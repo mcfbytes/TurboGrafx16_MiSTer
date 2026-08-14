@@ -8,12 +8,38 @@
 #
 # --------------------------------------------------------------------------
 
+# Wave-P CD-over-AXI ring, phase A (GO-3 A/B knob: same tree, macro on/off).
+# Off -> f2h_irq reverts to the stock 2-bit concat and no LW bridge exists.
+#
+# !! OFF-ARM (macro removed or =0) IS NOT PROBE-SAFE !!
+#   The kernel side is deployed unconditionally -- mister_lw_window (uio8)
+#   maps 0xFF200000/2MB no matter which rbf is loaded.  On the off arm no
+#   fabric slave answers ANY offset of that window, and an unanswered LW
+#   access is a silent, exception-free, power-cycle-only SoC hang (H-1).
+#   That includes the ID/provenance reads (0x101C "MDB1" / 0x113C "CDR1") --
+#   the natural way to ask "which arm is loaded?" IS the hang.  Discriminate
+#   arms by the SPI coretype/version string ONLY; no LW touch of any kind on
+#   an off-arm build, bursts entering the window from below included.
+#
+# !! ON-ARM PRE-BUILD GATE !!
+#   Before the first --really-program of any MISTER_DOORBELL=1 (or
+#   MISTER_CD_RING=1) build, the
+#   cyclonev_hps_interface_hps2fpga_light_weight port list in
+#   sys/hps_lw_bridge.sv must be diffed against this Quartus install's
+#   eda/sim_lib/cyclonev_atoms.v, and the fitter report checked for
+#   port-width / unconnected-port warnings on that instance.  The header of
+#   sys/hps_lw_bridge.sv carries the three-step checklist: a wrong port
+#   width builds a board-hanging bridge and only warns.  Steps 1-2 closed
+#   against cyclonev_components.vhd on the pilot; step 3 (fitter report) is
+#   still OPEN on the TG16 build -- OPEN-CDR-4.
+set_global_assignment -name VERILOG_MACRO "MISTER_DOORBELL=1"
+
 set_global_assignment -name TOP_LEVEL_ENTITY sys_top
 set_global_assignment -name PARTITION_NETLIST_TYPE SOURCE -section_id Top
 set_global_assignment -name PARTITION_FITTER_PRESERVATION_LEVEL PLACEMENT_AND_ROUTING -section_id Top
 set_global_assignment -name PARTITION_COLOR 16764057 -section_id Top
 
-set_global_assignment -name LAST_QUARTUS_VERSION "17.0.2 Standard Edition"
+set_global_assignment -name LAST_QUARTUS_VERSION "17.0.2 Lite Edition"
 
 set_global_assignment -name GENERATE_RBF_FILE ON
 set_global_assignment -name PROJECT_OUTPUT_DIRECTORY output_files
