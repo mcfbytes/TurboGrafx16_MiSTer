@@ -1,0 +1,801 @@
+//============================================================================
+//  tb/cd_ring_reader_tb.v  --  full-chain ring consume testbench
+//
+//  The complete milestone-1 gateware chain, everything RTL that ships:
+//
+//    TB "ARM model" -> lw_axi_regbus -> mister_cd_ring -> mister_ddr_injector
+//         |                                   |                 |
+//         +--- slot writes into a behavioral  |                 +-- behavioral
+//              DDR model (Avalon-MM slave, ---+                     Avalon DDR
+//              random waitrequest/gaps)                             model
+//                                             |
+//                        cdr_* stream -> cdr_emu_tap -> behavioral
+//                                                       deserializer model
+//
+//  The TB boundary is pinned at the replay stream / deserializer inputs
+//  (study risk 8: the VHDL CD stack cannot be co-simulated with iverilog);
+//  the deserializer model implements the semantics of the TurboGrafx16.sv
+//  FSM (header word {DM,len}, word count) and captures every word for a
+//  byte-exact compare against the published golden image.
+//
+//  A ddram.sv-shaped emu traffic generator (random single-beat reads and
+//  writes with a shadow-checked data pattern) runs CONCURRENTLY through
+//  the injector for the whole test: every emu read must return its shadow
+//  value even while ring bursts stream -- the arbitration/routing proof.
+//
+//  Run (Icarus):
+//    iverilog -g2012 -s cd_ring_reader_tb -o cd_ring_reader_tb.vvp \
+//        sys/hps_lw_bridge.sv sys/mister_cd_ring.v \
+//        sys/mister_ddr_injector.v tb/cd_ring_reader_tb.v
+//    vvp cd_ring_reader_tb.vvp
+//
+//  Coverage (task deliverable 4, consume half):
+//   C1  ring consume cycle: HEAD write -> header beat read at the slot
+//       base (never the descriptor page), seq-vs-TAIL compare, <=32-beat
+//       slot bursts, paced byte-exact replay, TAIL advance, SUM oracle.
+//       All five legacy record shapes (2050 data / 2354 CDDA / 100
+//       subcode / 12 status / 6 dirinfo) + slot-index wrap past 16
+//       records + a 4-record backlog delivered by ONE HEAD write.
+//   C2  request/raise/ack round trip against the bus model: CD_DATA_END
+//       edge -> tap toggle -> doorbell level -> CAUSE drain (0x8105) ->
+//       re-arm; TSTAMP_REQ/TSTAMP_HEAD deltas sane.
+//   C3  REQ_LBA/REQ_CNT: ARM-seeded, fabric-stepped per data record.
+//   C4  fault legs, all COUNTED and RECOVERED (never a hang): bad magic,
+//       stale seq, bad length (odd / zero / oversize), response timeout
+//       (dropped beats) -- ERRS increments, record skipped, TAIL advances,
+//       next good record replays byte-exact.
+//   C5  knob-off consume probes: RING_EN=0 with a published backlog ->
+//       the fabric issues NO DDR read, TAIL holds, nothing reaches the
+//       deserializer; re-arm -> backlog drains correctly (GO-3 posture:
+//       the negotiation knob alone gates every ring behavior).
+//   C6  emu non-interference: the shadow-checked emu stream stays correct
+//       through all of the above (injector routing under contention).
+//============================================================================
+
+`timescale 1ns/1ps
+
+module cd_ring_reader_tb;
+
+// ------------------------------------------------------------------ clocks
+reg clk = 1'b0;                     // clk_100m
+always #5 clk = ~clk;
+reg clk_ram = 1'b0;                 // 85.9 MHz-ish
+always #5.82 clk_ram = ~clk_ram;
+reg clk_sys = 1'b0;                 // exactly clk_ram/2 (same-PLL shape)
+always @(posedge clk_ram) clk_sys = ~clk_sys;
+
+reg reset = 1'b1;
+
+// ------------------------------------------------------ geometry constants
+localparam [28:0] RING_BEAT = 29'h07E00000;   // phys 0x3F00_0000 >> 3
+localparam [28:0] EMU_BEAT  = 29'h06000000;   // phys 0x3000_0000 >> 3
+localparam [15:0] MAGIC     = 16'hCD5A;
+
+// --------------------------------------------------------------- AXI3 wires
+reg  [11:0] awid    = 12'd0;
+reg  [20:0] awaddr  = 21'd0;
+reg   [3:0] awlen   = 4'd0;
+reg   [2:0] awsize  = 3'd2;
+reg   [1:0] awburst = 2'b01;
+reg         awvalid = 1'b0;
+wire        awready;
+reg  [31:0] wdata_r = 32'd0;
+reg   [3:0] wstrb_r = 4'hF;
+reg         wlast_r = 1'b0;
+reg         wvalid_r= 1'b0;
+wire        wready;
+wire [11:0] bid;
+wire  [1:0] bresp;
+wire        bvalid;
+reg         bready  = 1'b1;
+reg  [11:0] arid    = 12'd0;
+reg  [20:0] araddr  = 21'd0;
+reg   [3:0] arlen   = 4'd0;
+reg   [2:0] arsize  = 3'd2;
+reg   [1:0] arburst = 2'b01;
+reg         arvalid = 1'b0;
+wire        arready;
+wire [11:0] rid;
+wire [31:0] rdata;
+wire  [1:0] rresp;
+wire        rlast;
+wire        rvalid;
+reg         rready  = 1'b0;
+
+wire [20:0] lw_raddr, lw_waddr;
+wire        lw_ren, lw_rd_ack, lw_rd_word, lw_write;
+wire [31:0] lw_rdata, lw_wdata;
+wire  [3:0] lw_be;
+wire        doorbell;
+
+lw_axi_regbus adapter
+(
+	.clk(clk),
+	.awid(awid), .awaddr(awaddr), .awlen(awlen), .awsize(awsize),
+	.awburst(awburst), .awvalid(awvalid), .awready(awready),
+	.wdata(wdata_r), .wstrb(wstrb_r), .wlast(wlast_r),
+	.wvalid(wvalid_r), .wready(wready),
+	.bid(bid), .bresp(bresp), .bvalid(bvalid), .bready(bready),
+	.arid(arid), .araddr(araddr), .arlen(arlen), .arsize(arsize),
+	.arburst(arburst), .arvalid(arvalid), .arready(arready),
+	.rid(rid), .rdata(rdata), .rresp(rresp), .rlast(rlast),
+	.rvalid(rvalid), .rready(rready),
+	.lw_raddr(lw_raddr), .lw_ren(lw_ren), .lw_rd_ack(lw_rd_ack),
+	.lw_rd_word(lw_rd_word), .lw_rdata(lw_rdata),
+	.lw_waddr(lw_waddr), .lw_write(lw_write), .lw_wdata(lw_wdata),
+	.lw_be(lw_be)
+);
+
+// -------------------------------------------------------------------- DUTs
+wire [28:0] cdr_ddr_address;
+wire  [7:0] cdr_ddr_burstcnt;
+wire        cdr_ddr_read, cdr_ddr_rdv, cdr_ddr_wait;
+wire [15:0] cdr_dout;
+wire        cdr_strobe, cdr_download, cdr_enable, cdr_credit;
+wire  [5:0] cdr_index;
+
+// BEAT_TIMEOUT shrunk so the dropped-beat leg (C4) runs in microseconds
+mister_cd_ring #(.BEAT_TIMEOUT(16'h03FF)) dut
+(
+	.clk(clk),
+	.reset(reset),
+	.lw_raddr(lw_raddr), .lw_ren(lw_ren), .lw_rd_ack(lw_rd_ack),
+	.lw_rd_word(lw_rd_word), .lw_rdata(lw_rdata),
+	.lw_waddr(lw_waddr), .lw_write(lw_write), .lw_wdata(lw_wdata),
+	.lw_be(lw_be),
+	.doorbell(doorbell),
+	.clk_ddr(clk_ram),
+	.ddr_address(cdr_ddr_address),
+	.ddr_burstcnt(cdr_ddr_burstcnt),
+	.ddr_read(cdr_ddr_read),
+	.ddr_readdata(mem_readdata),
+	.ddr_readdatavalid(cdr_ddr_rdv),
+	.ddr_waitrequest(cdr_ddr_wait),
+	.cdr_dout(cdr_dout),
+	.cdr_strobe(cdr_strobe),
+	.cdr_index(cdr_index),
+	.cdr_download(cdr_download),
+	.cdr_enable(cdr_enable),
+	.cdr_credit_toggle(cdr_credit)
+);
+
+// emu master wires (the traffic generator below)
+reg  [28:0] emu_address    = 29'd0;
+reg   [7:0] emu_burstcount = 8'd1;
+reg         emu_read       = 1'b0;
+reg         emu_write      = 1'b0;
+reg  [63:0] emu_writedata  = 64'd0;
+reg   [7:0] emu_byteenable = 8'hFF;
+wire        emu_waitrequest, emu_readdatavalid;
+wire [63:0] emu_readdata;
+
+wire [28:0] mem_address;
+wire  [7:0] mem_burstcount;
+wire        mem_read, mem_write;
+wire [63:0] mem_writedata;
+wire  [7:0] mem_byteenable;
+reg         mem_waitrequest;
+reg  [63:0] mem_readdata = 64'd0;
+reg         mem_readdatavalid = 1'b0;
+
+mister_ddr_injector injector
+(
+	.clk(clk_ram),
+	.emu_address(emu_address), .emu_burstcount(emu_burstcount),
+	.emu_read(emu_read), .emu_write(emu_write),
+	.emu_writedata(emu_writedata), .emu_byteenable(emu_byteenable),
+	.emu_waitrequest(emu_waitrequest),
+	.emu_readdata(emu_readdata), .emu_readdatavalid(emu_readdatavalid),
+	.ring_address(cdr_ddr_address), .ring_burstcnt(cdr_ddr_burstcnt),
+	.ring_read(cdr_ddr_read), .ring_waitrequest(cdr_ddr_wait),
+	.ring_readdatavalid(cdr_ddr_rdv),
+	.mem_address(mem_address), .mem_burstcount(mem_burstcount),
+	.mem_read(mem_read), .mem_write(mem_write),
+	.mem_writedata(mem_writedata), .mem_byteenable(mem_byteenable),
+	.mem_waitrequest(mem_waitrequest),
+	.mem_readdata(mem_readdata), .mem_readdatavalid(mem_readdatavalid)
+);
+
+// emu-side tap + credit source
+reg cd_dat_req = 1'b0;
+wire        cdd_wr;
+wire [15:0] cdd_dout;
+wire        cdd_data_dl, cdd_audio_dl, cdd_sub_dl, ring_en_sys;
+
+cdr_emu_tap tap
+(
+	.clk_sys(clk_sys),
+	.clk_stream(clk_ram),
+	.cdr_dout(cdr_dout), .cdr_strobe(cdr_strobe), .cdr_index(cdr_index),
+	.cdr_download(cdr_download), .cdr_enable(cdr_enable),
+	.cd_dat_req(cd_dat_req), .cdr_credit(cdr_credit),
+	.ioctl_wr(1'b0), .ioctl_dout(16'd0),
+	.cd_data_download(1'b0), .cd_audio_download(1'b0),
+	.cd_subcode_download(1'b0),
+	.cdd_wr(cdd_wr), .cdd_dout(cdd_dout),
+	.cdd_data_dl(cdd_data_dl), .cdd_audio_dl(cdd_audio_dl),
+	.cdd_sub_dl(cdd_sub_dl),
+	.ring_en_sys(ring_en_sys)
+);
+
+// ------------------------------------------------------- behavioral DDR
+reg [63:0] ddr_mem [0:16383];       // the 128 KiB ring window
+reg [63:0] emu_mem [0:2047];        // a slice of the emu's 0x3000_0000 space
+
+integer errors = 0;
+integer checks = 0;
+
+task check;
+	input        cond;
+	input [99*8:1] msg;
+	begin
+		checks = checks + 1;
+		if (!cond) begin
+			errors = errors + 1;
+			$display("FAIL @%0t: %0s", $time, msg);
+		end
+	end
+endtask
+
+task chk_eq;
+	input [31:0] got;
+	input [31:0] exp;
+	input [99*8:1] msg;
+	begin
+		checks = checks + 1;
+		if (got !== exp) begin
+			errors = errors + 1;
+			$display("FAIL @%0t: %0s (got %08x exp %08x)", $time, msg, got, exp);
+		end
+	end
+endtask
+
+// Avalon slave model: single outstanding read burst, random waitrequest,
+// random inter-beat gaps.  Writes commit immediately when accepted.
+// model_drop_beats (C4) DELAYS a ring read's response far past the
+// engine's BEAT_TIMEOUT instead of swallowing it: on real hardware the
+// f2sdram fabric always answers eventually, so the honest fault model is
+// "response slower than the deadline" -- the engine must count the
+// timeout and skip, and the straggler beats must drain harmlessly.
+reg        model_drop_beats = 1'b0;
+integer    m_beats = 0;               // beats left to stream
+reg [28:0] m_addr;
+integer    m_gap = 0;
+reg        ring_read_seen = 1'b0;     // C5 monitor
+integer    m_seed = 32'h5EED;
+
+wire model_busy = (m_beats > 0);
+
+always @(*) mem_waitrequest = model_busy | wr_hold;
+reg wr_hold = 1'b0;
+
+always @(posedge clk_ram) begin
+	// random single-cycle command holdoff (~25%)
+	wr_hold <= ($random(m_seed) & 3) == 0;
+
+	mem_readdatavalid <= 1'b0;
+
+	// stream pending read beats with random gaps
+	if (m_beats > 0) begin
+		if (m_gap > 0) m_gap <= m_gap - 1;
+		else begin
+			if (m_addr >= RING_BEAT && m_addr < RING_BEAT + 29'd16384)
+				mem_readdata <= ddr_mem[m_addr - RING_BEAT];
+			else if (m_addr >= EMU_BEAT && m_addr < EMU_BEAT + 29'd2048)
+				mem_readdata <= emu_mem[m_addr - EMU_BEAT];
+			else
+				mem_readdata <= {2{{~m_addr, 3'b101}}};
+			mem_readdatavalid <= 1'b1;
+			m_addr  <= m_addr + 29'd1;
+			m_beats <= m_beats - 1;
+			m_gap   <= $random(m_seed) & 3;
+		end
+	end
+
+	// command accept
+	if (!mem_waitrequest) begin
+		if (mem_read) begin
+			m_beats <= mem_burstcount;
+			m_addr  <= mem_address;
+			// the delay leg stalls RING responses only, far past the
+			// engine deadline; emu reads keep their normal latency
+			if (model_drop_beats && mem_address >= RING_BEAT)
+				m_gap <= 3000;
+			else
+				m_gap <= $random(m_seed) & 3;
+			// invariants the design pins
+			if (mem_address >= RING_BEAT && mem_address < RING_BEAT + 29'd512) begin
+				errors = errors + 1;
+				$display("FAIL @%0t: fabric read the DESCRIPTOR PAGE (beat %07x)",
+				         $time, mem_address);
+			end
+			check(mem_burstcount <= 8'd32, "burst length capped at 32 beats");
+			if (mem_address >= RING_BEAT) ring_read_seen = 1'b1;
+		end
+		else if (mem_write) begin
+			if (mem_address >= EMU_BEAT && mem_address < EMU_BEAT + 29'd2048) begin
+				if (mem_byteenable === 8'hFF)
+					emu_mem[mem_address - EMU_BEAT] <= mem_writedata;
+			end
+			check(mem_address < RING_BEAT || mem_address >= RING_BEAT + 29'd16384,
+			      "no fabric-side WRITE may reach the ring window");
+		end
+	end
+end
+
+// ----------------------------------------------- emu traffic generator (C6)
+// ddram.sv shape: single-beat, single-outstanding, shadow-checked
+reg [63:0] emu_shadow [0:2047];
+integer    e_seed = 32'hE300;
+integer    emu_reads_ok = 0;
+reg        emu_run = 1'b0;
+integer    ei;
+
+initial begin
+	for (ei = 0; ei < 2048; ei = ei + 1) begin
+		emu_mem[ei]    = {ei[15:0], 16'hE500, ei[15:0], 16'h0001};
+		emu_shadow[ei] = emu_mem[ei];
+	end
+end
+
+// command handshake helper: the command is presented at a negedge; every
+// negedge the (stable, NBA-driven) waitrequest is sampled, and the posedge
+// after a low sample is the single accepting edge.  Deassert right after
+// it so exactly one transfer is issued.
+reg e_done;
+task emu_wait_accept;
+	input is_read;
+	begin
+		#1;                               // settle after the presenting edge
+		e_done = 1'b0;
+		while (!e_done) begin
+			if (!emu_waitrequest) begin
+				@(posedge clk_ram);       // the ONE accepting edge
+				#1;
+				if (is_read) emu_read = 1'b0; else emu_write = 1'b0;
+				e_done = 1'b1;
+			end
+			else begin
+				@(negedge clk_ram);
+				#1;
+			end
+		end
+	end
+endtask
+
+reg [10:0] e_idx;
+reg [63:0] e_expect;
+always begin
+	@(negedge clk_ram);
+	if (emu_run && (($random(e_seed) & 7) == 0)) begin
+		e_idx = $random(e_seed) & 2047;
+		if ($random(e_seed) & 1) begin
+			// read + shadow check (single-outstanding, like ddram.sv)
+			emu_address    = EMU_BEAT + {18'd0, e_idx};
+			emu_burstcount = 8'd1;
+			emu_read       = 1'b1;
+			e_expect       = emu_shadow[e_idx];
+			emu_wait_accept(1'b1);
+			@(negedge clk_ram);
+			while (!emu_readdatavalid) @(negedge clk_ram);
+			checks = checks + 1;
+			if (emu_readdata !== e_expect) begin
+				errors = errors + 1;
+				$display("FAIL @%0t: emu read routed wrong (got %016x exp %016x)",
+				         $time, emu_readdata, e_expect);
+			end
+			else emu_reads_ok = emu_reads_ok + 1;
+		end
+		else begin
+			// write + shadow update
+			emu_address    = EMU_BEAT + {18'd0, e_idx};
+			emu_burstcount = 8'd1;
+			emu_writedata  = {$random(e_seed), $random(e_seed)};
+			emu_byteenable = 8'hFF;
+			emu_write      = 1'b1;
+			emu_wait_accept(1'b0);
+			emu_shadow[e_idx] = emu_writedata;
+		end
+	end
+end
+
+// ------------------------------------------- deserializer model (clk_sys)
+// Captures every muxed word while a download select frames it; on the
+// frame close the record is compared against the golden queue.
+reg [15:0] rx_words [0:1199];
+integer    rx_count = 0;
+reg  [2:0] rx_sel   = 3'd0;
+reg        rx_dl_d  = 1'b0;
+integer    rx_records = 0;
+
+// golden queue
+reg [15:0] gold [0:63][0:1199];     // [record][word]
+integer    gold_words [0:63];
+reg  [2:0] gold_sel   [0:63];
+integer    pub_n = 0;               // records published (good ones only)
+integer    con_n = 0;               // records checked
+
+wire rx_dl_any = cdd_data_dl | cdd_audio_dl | cdd_sub_dl;
+integer w;
+
+always @(posedge clk_sys) begin
+	if (cdd_wr && rx_dl_any) begin
+		rx_words[rx_count] <= cdd_dout;
+		rx_count <= rx_count + 1;
+		rx_sel   <= {cdd_sub_dl, cdd_audio_dl, cdd_data_dl};
+	end
+	rx_dl_d <= rx_dl_any;
+	if (rx_dl_d && !rx_dl_any && rx_count > 0) begin
+		// frame closed: compare against the golden record
+		checks = checks + 1;
+		if (con_n >= pub_n) begin
+			errors = errors + 1;
+			$display("FAIL @%0t: unexpected record delivered (none pending)", $time);
+		end
+		else begin
+			if (rx_count !== gold_words[con_n & 63]) begin
+				errors = errors + 1;
+				$display("FAIL @%0t: record %0d word count %0d != %0d",
+				         $time, con_n, rx_count, gold_words[con_n & 63]);
+			end
+			else begin
+				for (w = 0; w < rx_count; w = w + 1) begin
+					if (rx_words[w] !== gold[con_n & 63][w]) begin
+						errors = errors + 1;
+						$display("FAIL @%0t: record %0d word %0d: %04x != %04x",
+						         $time, con_n, w, rx_words[w], gold[con_n & 63][w]);
+					end
+				end
+			end
+			if (rx_sel !== gold_sel[con_n & 63]) begin
+				errors = errors + 1;
+				$display("FAIL @%0t: record %0d framed on wrong select (%b exp %b)",
+				         $time, con_n, rx_sel, gold_sel[con_n & 63]);
+			end
+			con_n = con_n + 1;
+		end
+		rx_records = rx_records + 1;
+		rx_count <= 0;
+	end
+end
+
+// ------------------------------------------------------------ LW bus tasks
+localparam [20:0] A_CAUSE   = 21'h001100;
+localparam [20:0] A_HEAD    = 21'h00110C;
+localparam [20:0] A_TAIL    = 21'h001110;
+localparam [20:0] A_CTRL    = 21'h001114;
+localparam [20:0] A_STATUS  = 21'h001118;
+localparam [20:0] A_REQLBA  = 21'h00111C;
+localparam [20:0] A_REQCNT  = 21'h001120;
+localparam [20:0] A_GEN     = 21'h001124;
+localparam [20:0] A_TSREQ   = 21'h001128;
+localparam [20:0] A_TSHEAD  = 21'h00112C;
+localparam [20:0] A_SUM     = 21'h001134;
+localparam [20:0] A_ERRS    = 21'h001138;
+localparam [20:0] A_ID      = 21'h00113C;
+
+integer wd;
+`define WATCHDOG(cond, what) \
+	wd = 0; \
+	while (cond) begin \
+		wd = wd + 1; \
+		if (wd > 1000) begin \
+			$display("FATAL @%0t: bus hung waiting for %0s", $time, what); \
+			$display("READER-TB: FAIL (bus hang)"); \
+			$finish; \
+		end \
+		@(negedge clk); \
+	end
+
+reg [31:0] rd_data;
+
+task axi_rd;
+	input [20:0] addr;
+	begin
+		@(negedge clk);
+		araddr  = addr; arlen = 4'd0; arsize = 3'd2; arburst = 2'b01;
+		arid    = arid + 12'd1;
+		arvalid = 1'b1;
+		`WATCHDOG(!arready, "ARREADY")
+		@(posedge clk); #1 arvalid = 1'b0;
+		@(negedge clk);
+		`WATCHDOG(!rvalid, "RVALID")
+		rready  = 1'b1;
+		rd_data = rdata;
+		@(posedge clk); #1 rready = 1'b0;
+	end
+endtask
+
+task axi_wr;
+	input [20:0] addr;
+	input [31:0] data;
+	begin
+		@(negedge clk);
+		awaddr  = addr; awlen = 4'd0; awsize = 3'd2; awburst = 2'b01;
+		awid    = awid + 12'd1;
+		awvalid = 1'b1;
+		`WATCHDOG(!awready, "AWREADY")
+		@(posedge clk); #1 awvalid = 1'b0;
+		@(negedge clk);
+		wdata_r  = data; wstrb_r = 4'hF; wlast_r = 1'b1;
+		wvalid_r = 1'b1;
+		`WATCHDOG(!wready, "WREADY")
+		@(posedge clk); #1 wvalid_r = 1'b0; wlast_r = 1'b0;
+		@(negedge clk);
+		`WATCHDOG(!bvalid, "BVALID")
+	end
+endtask
+
+// ------------------------------------------------------------- ARM model
+integer   head_v = 0;               // producer index (mirror of HEAD)
+integer   g_seed = 32'h60D1;
+reg [31:0] sum_expect = 32'd0;
+
+// write one record image into the slot for `head_v', build the golden copy;
+// seq/magic/len come from the arguments so fault legs can lie
+task write_slot;
+	input  [5:0] index;
+	input [15:0] len;        // image byte length as claimed in the header
+	input [15:0] seq;
+	input [15:0] magic;
+	input [15:0] true_len;   // words actually generated = true_len/2
+	input        push_gold;  // 0 for fault records (no replay expected)
+	integer slot, nw, wi, bi;
+	reg [15:0] wv;
+	reg [63:0] beat;
+	begin
+		slot = head_v & 15;
+		ddr_mem[(slot+1)*512] = {len, 8'h00, {2'b00, index}, seq, magic};
+		nw = true_len / 2;
+		beat = 64'd0;
+		for (wi = 0; wi < nw; wi = wi + 1) begin
+			wv = $random(g_seed);
+			if (push_gold) begin
+				gold[pub_n & 63][wi] = wv;
+				sum_expect = sum_expect + wv[7:0] + wv[15:8];
+			end
+			beat[(wi % 4)*16 +: 16] = wv;
+			if ((wi % 4) == 3) begin
+				ddr_mem[(slot+1)*512 + 1 + wi/4] = beat;
+				beat = 64'd0;
+			end
+		end
+		if ((nw % 4) != 0) ddr_mem[(slot+1)*512 + 1 + nw/4] = beat;
+		if (push_gold) begin
+			gold_words[pub_n & 63] = nw;
+			gold_sel[pub_n & 63]   = (index == 6'd2) ? 3'b001 :
+			                         (index == 6'd3) ? 3'b010 : 3'b100;
+			pub_n = pub_n + 1;
+		end
+	end
+endtask
+
+// publish one well-formed record and deliver it with the HEAD write
+task publish;
+	input [5:0]  index;
+	input [15:0] len;
+	begin
+		write_slot(index, len, head_v[15:0], MAGIC, len, 1'b1);
+		head_v = head_v + 1;
+		axi_wr(A_HEAD, head_v & 32'h0000FFFF);
+	end
+endtask
+
+// stage a record without the HEAD write (backlog legs)
+task stage;
+	input [5:0]  index;
+	input [15:0] len;
+	begin
+		write_slot(index, len, head_v[15:0], MAGIC, len, 1'b1);
+		head_v = head_v + 1;
+	end
+endtask
+
+// bounded wait until TAIL catches up with head_v
+task wait_drained;
+	input integer bound;    // in 100-poll units
+	integer p;
+	begin
+		p = 0;
+		axi_rd(A_TAIL);
+		while ((rd_data[15:0] !== head_v[15:0]) && (p < bound)) begin
+			p = p + 1;
+			repeat (100) @(negedge clk);
+			axi_rd(A_TAIL);
+		end
+		chk_eq({16'd0, rd_data[15:0]}, head_v & 32'h0000FFFF,
+		       "TAIL reached HEAD (record(s) drained)");
+	end
+endtask
+
+// bounded wait until every published good record has been checked
+task wait_consumed;
+	input integer bound;
+	integer p;
+	begin
+		p = 0;
+		while ((con_n < pub_n) && (p < bound)) begin
+			p = p + 1;
+			repeat (100) @(negedge clk);
+		end
+		check(con_n == pub_n, "all published records replayed and checked");
+	end
+endtask
+
+// ------------------------------------------------------------------- legs
+integer i;
+reg [31:0] v0, ts_req, ts_head;
+
+initial begin
+	$display("== cd_ring_reader_tb ==");
+	for (i = 0; i < 16384; i = i + 1) ddr_mem[i] = 64'hBAD0BAD0BAD0BAD0;
+
+	reset = 1'b1;
+	repeat (20) @(negedge clk);
+	reset = 1'b0;
+	repeat (20) @(negedge clk);
+	axi_rd(A_ID); chk_eq(rd_data, 32'h43445231, "ID answers CDR1");
+
+	emu_run = 1'b1;                     // C6 runs from here to the end
+
+	// arm the ring; clear the oracle
+	axi_wr(A_CTRL, 32'h0000_0003);      // RING_EN + SUM_CLR
+	repeat (40) @(negedge clk);
+
+	// C1: one record of every legacy shape, in the legacy mix
+	$display("C1: shape sweep (100/12/2050/2354/6)...");
+	publish(6'd4, 16'd100);   wait_drained(200); wait_consumed(50);
+	publish(6'd2, 16'd12);    wait_drained(200); wait_consumed(50);
+	publish(6'd2, 16'd2050);  wait_drained(3000); wait_consumed(50);
+	publish(6'd3, 16'd2354);  wait_drained(3000); wait_consumed(50);
+	publish(6'd2, 16'd6);     wait_drained(200); wait_consumed(50);
+	axi_rd(A_SUM);  chk_eq(rd_data, sum_expect, "C1: SUM oracle matches");
+	axi_rd(A_ERRS); chk_eq(rd_data, 32'd0,      "C1: ERRS all zero");
+
+	// C1: 4-record backlog behind ONE HEAD write, wrapping the slot index
+	$display("C1: backlog + wrap...");
+	stage(6'd3, 16'd100);
+	stage(6'd4, 16'd100);
+	stage(6'd2, 16'd12);
+	stage(6'd3, 16'd2354);
+	axi_wr(A_HEAD, head_v & 32'h0000FFFF);
+	wait_drained(4000); wait_consumed(100);
+	// keep publishing past 16 records total to wrap every slot
+	for (i = 0; i < 9; i = i + 1) begin
+		publish(6'd2, 16'd100);
+	end
+	wait_drained(2000); wait_consumed(200);
+	axi_rd(A_SUM);  chk_eq(rd_data, sum_expect, "C1: SUM after wrap");
+	axi_rd(A_ERRS); chk_eq(rd_data, 32'd0,      "C1: still no faults");
+
+	// C2: request/raise/ack round trip
+	$display("C2: credit round trip...");
+	axi_rd(A_GEN); v0 = rd_data;
+	@(negedge clk_sys); cd_dat_req = 1'b1;      // CD_DATA_END edge
+	i = 0;
+	while (doorbell !== 1'b1 && i < 200) begin i = i + 1; @(negedge clk); end
+	check(doorbell === 1'b1, "C2: doorbell raised by CD_DATA_END");
+	@(negedge clk_sys); cd_dat_req = 1'b0;
+	axi_rd(A_GEN);   chk_eq(rd_data, v0 + 1, "C2: GEN counted");
+	axi_rd(A_CAUSE); chk_eq(rd_data, 32'h00018105, "C2: honest BLK payload");
+	repeat (2) @(negedge clk);
+	check(doorbell === 1'b0, "C2: drained by the clearing read");
+	// serve the credit like cd-serve would; timestamps must order
+	axi_rd(A_TSREQ); ts_req = rd_data;
+	publish(6'd2, 16'd2050);
+	axi_rd(A_TSHEAD); ts_head = rd_data;
+	check(ts_head - ts_req < 32'd100000, "C2: TSTAMP delta sane (<1ms)");
+	wait_drained(3000); wait_consumed(100);
+
+	// C3: REQ_LBA/REQ_CNT stepping
+	$display("C3: REQ stepping...");
+	axi_wr(A_REQLBA, 32'd1000);
+	axi_wr(A_REQCNT, 32'd5);
+	publish(6'd2, 16'd2050);
+	publish(6'd3, 16'd100);      // non-data: must NOT step
+	publish(6'd2, 16'd12);
+	wait_drained(4000); wait_consumed(100);
+	axi_rd(A_REQLBA); chk_eq(rd_data, 32'd1002, "C3: REQ_LBA += data records");
+	axi_rd(A_REQCNT); chk_eq(rd_data, 32'd3,    "C3: REQ_CNT -= data records");
+
+	// C4: fault legs -- counted, skipped, recovered
+	$display("C4: fault legs...");
+	// bad magic
+	write_slot(6'd2, 16'd100, head_v[15:0], 16'hBEEF, 16'd100, 1'b0);
+	head_v = head_v + 1;
+	axi_wr(A_HEAD, head_v & 32'h0000FFFF);
+	wait_drained(2000);
+	axi_rd(A_ERRS); chk_eq(rd_data, 32'h0000_0100, "C4: magic_bad counted");
+	// stale seq
+	write_slot(6'd2, 16'd100, head_v[15:0] + 16'd7, MAGIC, 16'd100, 1'b0);
+	head_v = head_v + 1;
+	axi_wr(A_HEAD, head_v & 32'h0000FFFF);
+	wait_drained(2000);
+	axi_rd(A_ERRS); chk_eq(rd_data, 32'h0000_0101, "C4: seq_mismatch counted");
+	// bad lengths: odd, zero, oversize
+	write_slot(6'd2, 16'd101, head_v[15:0], MAGIC, 16'd100, 1'b0);
+	head_v = head_v + 1;
+	write_slot(6'd2, 16'd0, head_v[15:0], MAGIC, 16'd0, 1'b0);
+	head_v = head_v + 1;
+	write_slot(6'd2, 16'd3000, head_v[15:0], MAGIC, 16'd100, 1'b0);
+	head_v = head_v + 1;
+	axi_wr(A_HEAD, head_v & 32'h0000FFFF);
+	wait_drained(2000);
+	axi_rd(A_ERRS); chk_eq(rd_data, 32'h0003_0101, "C4: len_bad counted x3");
+	// response timeout: the header beat arrives far past the deadline
+	model_drop_beats = 1'b1;
+	write_slot(6'd2, 16'd100, head_v[15:0], MAGIC, 16'd100, 1'b0);
+	head_v = head_v + 1;
+	axi_wr(A_HEAD, head_v & 32'h0000FFFF);
+	wait_drained(4000);
+	model_drop_beats = 1'b0;
+	axi_rd(A_ERRS); chk_eq(rd_data, 32'h0103_0101, "C4: hdr_timeout counted");
+	// let the straggler beat drain through the injector (the engine must
+	// drop it: exp_beats was forgotten at the timeout), then recover
+	i = 0;
+	while ((injector.pend_cnt != 9'd0) && (i < 8000)) begin
+		i = i + 1;
+		@(negedge clk_ram);
+	end
+	check(injector.pend_cnt == 9'd0, "C4: straggler beat drained (no wedge)");
+	repeat (50) @(negedge clk_ram);
+	// recovery: the very next good record replays byte-exact
+	publish(6'd2, 16'd2050);
+	wait_drained(3000); wait_consumed(100);
+	axi_rd(A_ERRS); chk_eq(rd_data, 32'h0103_0101, "C4: no new faults after recovery");
+
+	// C5: knob-off consume probes
+	$display("C5: knob off...");
+	axi_wr(A_CTRL, 32'h0000_0000);          // RING_EN = 0
+	repeat (200) @(negedge clk);            // let both enables settle
+	axi_rd(A_STATUS); check(rd_data[0] === 1'b0, "C5: engine enable dropped");
+	ring_read_seen = 1'b0;
+	stage(6'd2, 16'd100);                   // backlog while off
+	axi_wr(A_HEAD, head_v & 32'h0000FFFF);
+	repeat (4000) @(negedge clk_ram);
+	check(ring_read_seen === 1'b0, "C5: NO ring DDR read while off");
+	axi_rd(A_TAIL);
+	chk_eq({16'd0, rd_data[15:0]}, (head_v - 1) & 32'h0000FFFF,
+	       "C5: TAIL held while off");
+	check(con_n == pub_n - 1, "C5: nothing reached the deserializer");
+	// credit must not raise while off
+	axi_rd(A_GEN); v0 = rd_data;
+	@(negedge clk_sys); cd_dat_req = 1'b1;
+	repeat (60) @(negedge clk);
+	@(negedge clk_sys); cd_dat_req = 1'b0;
+	check(doorbell === 1'b0, "C5: no raise while off");
+	axi_rd(A_GEN); chk_eq(rd_data, v0, "C5: GEN unchanged while off");
+	// re-arm: the backlog drains
+	axi_wr(A_CTRL, 32'h0000_0001);
+	wait_drained(2000); wait_consumed(100);
+	axi_rd(A_ERRS); chk_eq(rd_data, 32'h0103_0101, "C5: clean drain after re-arm");
+
+	// C6 verdict material
+	repeat (2000) @(negedge clk_ram);       // let the emu stream run a tail
+	$display("C6: emu shadow-checked reads through the injector: %0d ok",
+	         emu_reads_ok);
+	check(emu_reads_ok > 100, "C6: emu stream exercised (>100 checked reads)");
+
+	// SUM_CLR clears the oracle and the fault counters
+	axi_wr(A_CTRL, 32'h0000_0003);
+	repeat (60) @(negedge clk);
+	axi_rd(A_SUM);  chk_eq(rd_data, 32'd0, "SUM_CLR clears SUM");
+	axi_rd(A_ERRS); chk_eq(rd_data, 32'd0, "SUM_CLR clears ERRS");
+
+	if (errors == 0)
+		$display("READER-TB: PASS (%0d checks, %0d records replayed byte-exact, %0d emu reads routed)",
+		         checks, con_n, emu_reads_ok);
+	else
+		$display("READER-TB: FAIL (%0d of %0d checks)", errors, checks);
+	$finish;
+end
+
+// global watchdog: nothing in this chain is allowed to hang
+initial begin
+	#80000000;  // 80 ms
+	$display("FATAL: global watchdog expired");
+	$display("READER-TB: FAIL (hang)");
+	$finish;
+end
+
+endmodule
