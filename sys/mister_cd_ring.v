@@ -150,6 +150,16 @@ module mister_cd_ring #(
 	input             cdr_credit_toggle  // async toggle from emu (clk_sys)
 );
 
+// Power-up values for the port-declared output regs (matches silicon
+// power-up; also keeps the emu-side async FIFO's write pointer from
+// sampling X on the first clock edge in simulation).
+initial begin
+	cdr_dout     = 16'd0;
+	cdr_strobe   = 1'b0;
+	cdr_index    = 6'd0;
+	cdr_download = 1'b0;
+end
+
 localparam [15:0] BLOCK_SEL   = 16'h0044;   // byte 0x1100 >> 6: claims 0x1100..0x113F
 localparam [15:0] REC_MAGIC   = 16'hCD5A;
 localparam [15:0] MAX_LEN     = 16'd2354;
