@@ -50,6 +50,15 @@
 //       the negotiation knob alone gates every ring behavior).
 //   C6  emu non-interference: the shadow-checked emu stream stays correct
 //       through all of the above (injector routing under contention).
+//   C7  exp_beats accounting + E_DRAIN watchdog (wave-P review).
+//       C7a is a MONITOR that runs for the whole run: every accepted burst
+//       must credit cmd_cnt to exp_beats, on every cycle, INCLUDING a cycle
+//       where a post-timeout straggler beat lands while exp_beats == 0.  The
+//       earlier RTL nested that whole update under `exp_beats != 0' and threw
+//       the credit away, starving the beat FIFO.  C7b injects the resulting
+//       desync directly and asserts the ring RECOVERS -- err_tmo counts and
+//       TAIL advances -- where it used to park in E_DRAIN forever with every
+//       error counter reading zero.
 //============================================================================
 
 `timescale 1ns/1ps
@@ -323,6 +332,44 @@ always @(posedge clk_ram) begin
 	end
 end
 
+// ------------------------------------------- C7a exp_beats credit monitor
+// Runs for the whole simulation. One rule: an accepted burst is ALWAYS
+// credited to exp_beats.  Sampled one clk_ddr edge after the accept, and
+// skipped only on edges where a timeout path deliberately forced exp_beats
+// to zero (err_tmo moves on exactly those edges) or where a leg is forcing
+// the signal by hand.
+reg  [8:0] c7_exp    = 9'd0;
+reg        c7_acc    = 1'b0;
+reg        c7_rdv    = 1'b0;
+reg  [7:0] c7_cnt    = 8'd0;
+reg  [7:0] c7_errtmo = 8'd0;
+reg        c7_inject = 1'b0;      // C7b holds this high while forcing
+integer    c7_credits  = 0;       // accepted bursts checked
+integer    c7_coincide = 0;       // ...of those, straggler-on-accept cycles
+reg  [8:0] c7_want;
+
+always @(posedge clk_ram) begin
+	if (!reset && c7_acc && !c7_inject && dut.err_tmo === c7_errtmo) begin
+		// counted into c7_credits rather than `checks': this fires thousands
+		// of times per run and one aggregate check at the end is the honest
+		// unit of evidence
+		c7_want = c7_exp - ((c7_rdv && c7_exp != 9'd0) ? 9'd1 : 9'd0)
+		                 + {1'd0, c7_cnt};
+		c7_credits = c7_credits + 1;
+		if (c7_rdv && c7_exp == 9'd0) c7_coincide = c7_coincide + 1;
+		if (dut.exp_beats !== c7_want) begin
+			errors = errors + 1;
+			$display("FAIL @%0t: C7a exp_beats credit lost (was %0d rdv=%b cnt=%0d -> got %0d exp %0d)",
+			         $time, c7_exp, c7_rdv, c7_cnt, dut.exp_beats, c7_want);
+		end
+	end
+	c7_exp    <= dut.exp_beats;
+	c7_acc    <= dut.cmd_accept;
+	c7_rdv    <= cdr_ddr_rdv;
+	c7_cnt    <= dut.cmd_cnt;
+	c7_errtmo <= dut.err_tmo;
+end
+
 // ----------------------------------------------- emu traffic generator (C6)
 // ddram.sv shape: single-beat, single-outstanding, shadow-checked
 reg [63:0] emu_shadow [0:2047];
@@ -414,6 +461,8 @@ integer    gold_words [0:63];
 reg  [2:0] gold_sel   [0:63];
 integer    pub_n = 0;               // records published (good ones only)
 integer    con_n = 0;               // records checked
+reg        expect_truncated = 1'b0; // C7b arms this around its injection
+integer    truncated_seen  = 0;
 
 wire rx_dl_any = cdd_data_dl | cdd_audio_dl | cdd_sub_dl;
 integer w;
@@ -431,6 +480,16 @@ always @(posedge clk_sys) begin
 		if (con_n >= pub_n) begin
 			errors = errors + 1;
 			$display("FAIL @%0t: unexpected record delivered (none pending)", $time);
+		end
+		else if (expect_truncated) begin
+			// C7b only: the replayer was aborted mid-record ON PURPOSE. A
+			// SHORT frame is the correct, visible outcome here -- the
+			// alternative this leg exists to forbid is a ring that quietly
+			// never delivers anything again.
+			truncated_seen = truncated_seen + 1;
+			check(rx_count < gold_words[con_n & 63],
+			      "C7b: aborted record arrives SHORT, not silently complete");
+			con_n = con_n + 1;
 		end
 		else begin
 			if (rx_count !== gold_words[con_n & 63]) begin
@@ -625,6 +684,8 @@ endtask
 // ------------------------------------------------------------------- legs
 integer i;
 reg [31:0] v0, ts_req, ts_head;
+integer    c7d_done = 0;
+reg  [7:0] c7d_cnt  = 8'd0;
 
 initial begin
 	$display("== cd_ring_reader_tb ==");
@@ -775,6 +836,97 @@ initial begin
 	$display("C6: emu shadow-checked reads through the injector: %0d ok",
 	         emu_reads_ok);
 	check(emu_reads_ok > 100, "C6: emu stream exercised (>100 checked reads)");
+
+	// C7b: the E_DRAIN watchdog. Inject the beat-accounting desync directly
+	// (the EFFECT the straggler-on-accept coincidence used to produce) and
+	// require the ring to recover instead of parking forever. Before the fix
+	// this leg hung: estate stuck at E_DRAIN, TAIL frozen, ERRS all zero.
+	$display("C7b: E_DRAIN watchdog...");
+	axi_wr(A_CTRL, 32'h0000_0003);          // clear the oracle + fault counters
+	repeat (60) @(negedge clk);
+	axi_rd(A_TAIL); v0 = rd_data & 32'h0000FFFF;
+	expect_truncated = 1'b1;
+	publish(6'd2, 16'd2050);
+	// wait until the burst reader is mid-record with beats outstanding, then
+	// erase one burst's worth of accounting
+	i = 0;
+	while ((dut.estate !== 4'd4 || dut.exp_beats === 9'd0) && i < 20000) begin
+		i = i + 1; @(posedge clk_ram);
+	end
+	check(i < 20000, "C7b: reached E_DATA with beats outstanding");
+	c7_inject = 1'b1;
+	force dut.exp_beats = 9'd0;
+	@(posedge clk_ram); @(posedge clk_ram);
+	release dut.exp_beats;
+	@(posedge clk_ram);
+	c7_inject = 1'b0;
+	// BEAT_TIMEOUT is 0x3FF here, so recovery must land well inside this wait
+	i = 0;
+	while (dut.estate !== 4'd0 && i < 200000) begin i = i + 1; @(posedge clk_ram); end
+	check(dut.estate === 4'd0, "C7b: reader returned to E_IDLE (no E_DRAIN wedge)");
+	check(dut.rp_busy === 1'b0, "C7b: replayer released");
+	// TAIL and ERRS come back through the B->A snapshot bundle, which is only
+	// recaptured when the channel is idle: poll, exactly as wait_drained does,
+	// or a single read races a stale snapshot.
+	wait_drained(2000);
+	axi_rd(A_TAIL);
+	chk_eq(rd_data & 32'h0000FFFF, v0 + 1, "C7b: TAIL advanced past the damaged record");
+	i = 0;
+	axi_rd(A_ERRS);
+	while (rd_data[31:24] === 8'd0 && i < 200) begin
+		i = i + 1; repeat (20) @(negedge clk); axi_rd(A_ERRS);
+	end
+	check(rd_data[31:24] !== 8'd0, "C7b: the wedge is COUNTED (err_tmo moved), never silent");
+	check(truncated_seen == 1, "C7b: the damaged record was delivered short, then closed");
+	expect_truncated = 1'b0;
+	// and the ring still works afterwards
+	axi_wr(A_CTRL, 32'h0000_0003);
+	repeat (60) @(negedge clk);
+	publish(6'd2, 16'd2050);
+	wait_drained(6000); wait_consumed(200);
+	axi_rd(A_ERRS); chk_eq(rd_data, 32'd0, "C7b: clean record after recovery");
+
+	// C7d: the straggler-on-accept COINCIDENCE itself, driven directly rather
+	// than waited for. On the exact cycle a burst command is accepted while
+	// exp_beats == 0, a post-timeout straggler beat is presented. The old
+	// accounting threw that burst's credit away here; the record must still
+	// replay byte-exact, and the C7a monitor above must see the coincidence.
+	$display("C7d: straggler-on-accept coincidence...");
+	c7d_done = 0;
+	i = 0;
+	publish(6'd2, 16'd2050);
+	while (!c7d_done && i < 400000) begin
+		@(negedge clk_ram);
+		i = i + 1;
+		if (dut.estate === 4'd4 && dut.cmd_accept === 1'b1 && dut.exp_beats === 9'd0) begin
+			c7d_cnt = dut.cmd_cnt;
+			force cdr_ddr_rdv = 1'b1;      // the straggler
+			@(posedge clk_ram);
+			#1 release cdr_ddr_rdv;
+			c7d_done = 1;
+		end
+	end
+	check(c7d_done == 1, "C7d: the coincidence was actually driven");
+	chk_eq({23'd0, dut.exp_beats}, {23'd0, c7d_cnt},
+	       "C7d: the accepted burst was still CREDITED across the straggler");
+	wait_drained(6000); wait_consumed(200);
+	axi_rd(A_ERRS); chk_eq(rd_data, 32'd0, "C7d: record replayed byte-exact, no faults");
+
+	// C7c: REQ_CNT is CLAMPED at zero. An exhausted credit counter must read
+	// exhausted -- unclamped it wrapped to 0xFFFFFFFF and the host's tick-heal
+	// fallback then dispatched phantom sectors on every quiet poll slice.
+	$display("C7c: REQ_CNT clamp...");
+	axi_wr(A_REQCNT, 32'd1);
+	publish(6'd2, 16'd2050);   wait_drained(6000); wait_consumed(200);
+	axi_rd(A_REQCNT); chk_eq(rd_data, 32'd0, "C7c: REQ_CNT reaches zero");
+	publish(6'd2, 16'd2050);   wait_drained(6000); wait_consumed(200);
+	axi_rd(A_REQCNT); chk_eq(rd_data, 32'd0, "C7c: REQ_CNT STAYS zero (no wrap to 0xFFFFFFFF)");
+	publish(6'd2, 16'd2050);   wait_drained(6000); wait_consumed(200);
+	axi_rd(A_REQCNT); chk_eq(rd_data, 32'd0, "C7c: still clamped after further retires");
+
+	$display("C7a: accepted bursts credit-checked: %0d (straggler-on-accept cycles: %0d)",
+	         c7_credits, c7_coincide);
+	check(c7_credits > 50, "C7a: the credit monitor actually ran");
 
 	// SUM_CLR clears the oracle and the fault counters
 	axi_wr(A_CTRL, 32'h0000_0003);

@@ -344,7 +344,12 @@ always @(posedge clk) begin
 			if (lw_be[2]) req_cnt[23:16] <= lw_wdata[23:16];
 			if (lw_be[3]) req_cnt[31:24] <= lw_wdata[31:24];
 		end
-		else if (retired_edge) req_cnt <= req_cnt - 32'd1;
+		// CLAMPED at zero. Unclamped, the first retire past the ARM's seed
+		// wrapped req_cnt to 0xFFFFFFFF and the host's tick-heal fallback --
+		// which dispatches whenever REQ_CNT != 0 -- then fired on every quiet
+		// poll slice forever, injecting sectors nobody requested into the CD
+		// path. A credit counter that has run out reads as run out.
+		else if (retired_edge && req_cnt != 32'd0) req_cnt <= req_cnt - 32'd1;
 	end
 end
 
@@ -456,6 +461,9 @@ reg [11:0] rp_words = 12'd0;  // 16-bit words in the record image
 reg  [5:0] rp_index = 6'd0;
 wire       rp_busy;
 wire       rp_done;           // pulse: record fully replayed
+wire       rp_starved;        // replayer wants a word the FIFO will never hold
+                              // (driven with the replayer, below): E_DRAIN's
+                              // watchdog condition
 
 // error counters (saturating) + byte sum
 reg  [7:0] err_seq   = 8'd0;
@@ -514,16 +522,28 @@ always @(posedge clk_ddr) begin
 	else if (rp_sum_add) sum <= sum + {24'd0, rp_sum_bytes};
 
 	// beat arrival: header beats are captured, data beats go to the FIFO;
-	// stray beats (post-timeout stragglers) are dropped by exp_beats
+	// stray beats (post-timeout stragglers) are dropped by exp_beats.
+	//
+	// The accounting is ONE unguarded expression on purpose. The earlier form
+	// nested the whole update under `if (exp_beats != 0)`, so a post-timeout
+	// straggler beat landing on the SAME cycle a burst was accepted swallowed
+	// that burst's `+ cmd_cnt` as well as the decrement it was meant to
+	// suppress. Those beats were then never counted, the FIFO ended short, and
+	// the replayer parked with rp_done that never pulsed -- the E_DRAIN wedge.
+	// Decrement and credit are independent terms; only the decrement is
+	// conditional. The timeout paths below still force exp_beats to 0 by
+	// assigning later in this same always block.
+	exp_beats <= exp_beats
+	           - ((ddr_readdatavalid && exp_beats != 9'd0) ? 9'd1 : 9'd0)
+	           + (cmd_accept ? {1'd0, cmd_cnt} : 9'd0);
+
 	if (ddr_readdatavalid) begin
-		if (exp_beats != 9'd0) exp_beats <= exp_beats - 9'd1 + (cmd_accept ? {1'd0, cmd_cnt} : 9'd0);
 		if (estate == E_HDR_WT) hdr <= ddr_readdata;
 		else if (estate == E_DATA && exp_beats != 9'd0) begin
 			bf_wr    <= 1'b1;
 			bf_wdata <= ddr_readdata;
 		end
 	end
-	else if (cmd_accept) exp_beats <= exp_beats + {1'd0, cmd_cnt};
 
 	if (cmd_accept) cmd_valid <= 1'b0;
 
@@ -617,11 +637,39 @@ always @(posedge clk_ddr) begin
 			end
 		end
 		if (beats_left == 9'd0 && exp_beats == 9'd0 && !cmd_valid
-		    && !ddr_readdatavalid) estate <= E_DRAIN;
+		    && !ddr_readdatavalid) begin
+			tmo    <= 16'd0;   // arm E_DRAIN's own bound
+			estate <= E_DRAIN;
+		end
 	end
 
 	E_DRAIN: begin
+		// BOUNDED. This was the module's only unbounded wait: if the beat
+		// FIFO ever ended short the replayer never pulsed rp_done and the
+		// ring stopped forever with every error counter reading zero -- a
+		// silent hang, which the header contract forbids.
+		//
+		// The bound is on STARVATION, not on elapsed time. A healthy drain
+		// legitimately spends the whole PACED replay here (PACE_CYCLES per
+		// word, thousands of cycles for a 2050-byte record), so a flat timer
+		// would fire on every good record. By E_DRAIN no beats remain
+		// outstanding -- E_DATA leaves only when beats_left and exp_beats are
+		// both zero -- so a replayer parked in P_WORDS with nothing unpacked
+		// and an empty FIFO is waiting on words that can never arrive. That,
+		// and only that, is counted; any progress rearms the counter. The
+		// exit is the one every other fault takes: abort the replayer, clear
+		// the FIFO, skip the record, keep the ring moving.
 		if (rp_done) estate <= E_RETIRE;
+		else if (!rp_starved) tmo <= 16'd0;
+		else begin
+			tmo <= tmo + 16'd1;
+			if (tmo == BEAT_TIMEOUT) begin
+				if (err_tmo != 8'hFF) err_tmo <= err_tmo + 8'd1;
+				rp_abort <= 1'b1;
+				bf_clr   <= 1'b1;
+				estate   <= E_SKIP;
+			end
+		end
 	end
 
 	E_RETIRE: begin
@@ -666,6 +714,9 @@ assign rp_busy = (pstate != P_IDLE);
 assign rp_done = rp_done_r;
 // pop a beat into the unpack register whenever it is empty
 assign bf_rd = (pstate == P_WORDS) && !have && !bf_empty;
+// ...and the same want with an EMPTY fifo is starvation. Meaningful only in
+// E_DRAIN, where no beats are outstanding and therefore none are coming.
+assign rp_starved = (pstate == P_WORDS) && !have && bf_empty;
 
 wire [15:0] cur_word = (phase == 2'd0) ? cur[15:0]  :
                        (phase == 2'd1) ? cur[31:16] :
