@@ -32,7 +32,11 @@
 #   width builds a board-hanging bridge and only warns.  Steps 1-2 closed
 #   against cyclonev_components.vhd on the pilot; step 3 (fitter report) is
 #   still OPEN on the TG16 build -- OPEN-CDR-4.
-set_global_assignment -name VERILOG_MACRO "MISTER_DOORBELL=1"
+#
+# Phase B: MISTER_CD_RING replaces MISTER_DOORBELL (design section 4.2 --
+# one driver of f2h_irq[8]; defining both fails elaboration by construction).
+# For a phase-A bring-up rbf swap the macro name back to MISTER_DOORBELL.
+set_global_assignment -name VERILOG_MACRO "MISTER_CD_RING=1"
 
 set_global_assignment -name TOP_LEVEL_ENTITY sys_top
 set_global_assignment -name PARTITION_NETLIST_TYPE SOURCE -section_id Top

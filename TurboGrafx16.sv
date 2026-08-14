@@ -79,7 +79,17 @@ video_freak video_freak
 
 `include "build_id.v"
 parameter CONF_STR = {
+`ifdef MISTER_CD_RING
+	// Wave-P negotiation tokens (milestone-1 design section 4.1): the BLK
+	// doorbell on pool line 8 with its cause word at LW 0x1100, the 64-byte
+	// register block, and the 128 KiB DDR ring window at aperture
+	// 0x1F00_0000.  Emitted by the macro-on build only; a stock legacy Main
+	// skips the field (no SS/UART/MIDI substrings), a ring-aware host
+	// validates it per the spec section 4.1 pipeline before any LW touch.
+	"TGFX16;IRQ:BLK=8:1100,AXI:1100:40:LW,AXI:1F000000:20000:DDR;",
+`else
 	"TGFX16;;",
+`endif
 	"FS0,PCEBIN,Load TurboGrafx;",
 `ifndef DEBUG_BUILD
 	"FS1,SGX,Load SuperGrafx;",
@@ -439,7 +449,11 @@ always @(posedge clk_sys) begin
 			cd_in[111:96] <= 16'h0001;
 			cd_in[112] <= ~cd_in[112];
 		end
-		else if (cd_dat_req && !cd_dat_req_old) begin
+		// Ring mode reroutes the credit off the single-slot mailbox: the
+		// same CD_DATA_END edge toggles CDR_CREDIT inside cdr_emu_tap and
+		// raises the BLK doorbell instead (ring_en_sys is constant 0 in
+		// macro-off builds, so this folds to the stock branch).
+		else if (cd_dat_req && !cd_dat_req_old && !ring_en_sys) begin
 			cd_in[111:96] <= 16'h0002;
 			cd_in[112] <= ~cd_in[112];
 		end
@@ -450,6 +464,59 @@ always @(posedge clk_sys) begin
 	end
 end
 
+// Wave-P milestone 1: the ring replay splice (hunks a+b of the design's
+// section 5.2).  cdr_emu_tap (sys/mister_cd_ring.v) re-times the CDR_*
+// stream (clk_ram domain) into clk_sys through a dual-clock FIFO and muxes
+// the five deserializer inputs between hps_io and the ring replayer; the
+// select changes only at a download-idle boundary.  With the ring disabled
+// -- and in macro-off builds, where the constant select folds away -- the
+// cdd_* signals are combinationally IDENTICAL to the legacy ones (GO-3).
+// Everything downstream of these five signals (the FSM below, the header
+// parse, the byte serializer, SCSI_FIFO, SCSI.vhd, cd.vhd, pce_top.vhd)
+// is untouched.
+wire        cdd_wr;
+wire [15:0] cdd_dout;
+wire        cdd_data_dl, cdd_audio_dl, cdd_sub_dl;
+wire        ring_en_sys;
+
+`ifdef MISTER_CD_RING
+cdr_emu_tap cdr_emu_tap
+(
+	.clk_sys(clk_sys),
+
+	.clk_stream(clk_ram),
+	.cdr_dout(CDR_DOUT),
+	.cdr_strobe(CDR_STROBE),
+	.cdr_index(CDR_INDEX),
+	.cdr_download(CDR_DOWNLOAD),
+	.cdr_enable(CDR_ENABLE),
+
+	.cd_dat_req(cd_dat_req),
+	.cdr_credit(CDR_CREDIT),
+
+	.ioctl_wr(ioctl_wr),
+	.ioctl_dout(ioctl_dout),
+	.cd_data_download(cd_data_download),
+	.cd_audio_download(cd_audio_download),
+	.cd_subcode_download(cd_subcode_download),
+
+	.cdd_wr(cdd_wr),
+	.cdd_dout(cdd_dout),
+	.cdd_data_dl(cdd_data_dl),
+	.cdd_audio_dl(cdd_audio_dl),
+	.cdd_sub_dl(cdd_sub_dl),
+
+	.ring_en_sys(ring_en_sys)
+);
+`else
+assign ring_en_sys  = 1'b0;
+assign cdd_wr       = ioctl_wr;
+assign cdd_dout     = ioctl_dout;
+assign cdd_data_dl  = cd_data_download;
+assign cdd_audio_dl = cd_audio_download;
+assign cdd_sub_dl   = cd_subcode_download;
+`endif
+
 reg [15:0] cd_dat;
 reg        cd_data_wr,cd_audio_wr,cd_subcode_wr;
 reg        cd_dat_byte;
@@ -459,30 +526,30 @@ always @(posedge clk_sys) begin
 	reg head_pos, cd_dat_write;
 	reg [14:0] cd_dat_len, cd_dat_cnt;
 
-	old_download <= cd_data_download | cd_audio_download | cd_subcode_download;
-	if ((~old_download && (cd_data_download || cd_audio_download || cd_subcode_download)) || reset) begin
+	old_download <= cdd_data_dl | cdd_audio_dl | cdd_sub_dl;
+	if ((~old_download && (cdd_data_dl || cdd_audio_dl || cdd_sub_dl)) || reset) begin
 		head_pos <= 0;
 		cd_dat_len <= 0;
 		cd_dat_cnt <= 0;
 	end
-	else if (ioctl_wr && (cd_data_download || cd_audio_download || cd_subcode_download)) begin
+	else if (cdd_wr && (cdd_data_dl || cdd_audio_dl || cdd_sub_dl)) begin
 		if (!head_pos) begin
-			{cd_dm,cd_dat_len} <= ioctl_dout;
+			{cd_dm,cd_dat_len} <= cdd_dout;
 			cd_dat_cnt <= 0;
 			head_pos <= 1;
 		end
 		else if (cd_dat_cnt < cd_dat_len) begin
 			cd_dat_write <= 1;
 			cd_dat_byte <= 0;
-			cd_dat <= ioctl_dout;
+			cd_dat <= cdd_dout;
 		end
 	end
 
 	if (cd_dat_write) begin
 		if (!cd_data_wr && !cd_audio_wr && !cd_subcode_wr) begin
-			cd_data_wr <= cd_data_download;
-			cd_audio_wr <= cd_audio_download;
-			cd_subcode_wr <= cd_subcode_download;
+			cd_data_wr <= cdd_data_dl;
+			cd_audio_wr <= cdd_audio_dl;
+			cd_subcode_wr <= cdd_sub_dl;
 		end
 		else begin
 			cd_data_wr <= 0;
