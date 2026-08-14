@@ -571,6 +571,22 @@ cyclonev_hps_interface_peripheral_uart uart
 );
 
 `ifdef MISTER_DOORBELL
+`ifdef MISTER_CD_RING
+// One doorbell line, ONE driver (design section 4.2): the pilot MDB block
+// and the CD ring block are mutually exclusive by construction.  Defining
+// both macros elaborates this nonexistent module and fails the build loudly
+// instead of quietly wiring two drivers onto f2h_irq[8].
+mister_doorbell_and_mister_cd_ring_both_claim_f2h_irq8 configuration_error();
+`endif
+`endif
+
+`ifdef MISTER_CD_RING
+// Wave-P milestone 1: BLK doorbell at f2h_irq[8] (GIC SPI 48), raised by
+// the core's CD_DATA_END credit through mister_cd_ring.  Bits [1:0] stay
+// bit-exact stock; bits [7:2] (platform reserve) and [63:9] stay hard zero.
+wire doorbell_raise;
+wire [63:0] f2h_irq = {55'd0, doorbell_raise, 6'd0, video_sync, HDMI_TX_VS};
+`elsif MISTER_DOORBELL
 // Wave-P pilot: doorbell line at f2h_irq[8] (GIC SPI 48 = uio0 =
 // mister_doorbell1 under the revised G-D1 DTS). Bits [1:0] stay bit-exact
 // stock; bits [7:2] (platform reserve) and [63:9] stay hard zero.
@@ -578,7 +594,8 @@ wire doorbell_raise;
 wire [63:0] f2h_irq = {55'd0, doorbell_raise, 6'd0, video_sync, HDMI_TX_VS};
 `else
 // !! GO-3 OFF-ARM HAZARD -- READ BEFORE PROBING A MACRO-OFF BUILD !!
-// With MISTER_DOORBELL off this is bit-exact stock: no LW bridge exists, so
+// With MISTER_DOORBELL and MISTER_CD_RING both off this is bit-exact
+// stock: no LW bridge exists, so
 // NOTHING in the fabric answers any offset of 0xFF200000/2MB.  The kernel
 // side is deployed unconditionally (mister_lw_window = uio8 maps the whole
 // window whatever rbf is loaded), so on THIS arm every LW access -- read or
@@ -598,7 +615,127 @@ cyclonev_hps_interface_interrupts interrupts
 	.irq(f2h_irq)
 );
 
-`ifdef MISTER_DOORBELL
+`ifdef MISTER_CD_RING
+////////////////////  CD-OVER-AXI RING (Wave-P milestone 1)  //////////
+// lwhps2fpga bridge (0xFF200000, 2 MB) + the CD ring register block /
+// BLK doorbell / DDR burst reader.  Bridge + registers on clk_100m
+// (h2f_user0_clk, SDC-constrained, always running); the reader and the
+// replay stream run on ram_clk (the emu's clk_ram, which also clocks
+// sysmem ram1).  hps_lw_bridge answers the ENTIRE window unconditionally
+// (H-1 law) and is reset-independent; mister_cd_ring clears doorbell and
+// mode state on core reset only.  mister_cd_ring is the SOLE driver of
+// f2h_irq[8] in this build (the pilot MDB block is excluded above).
+wire [20:0] db_lw_raddr, db_lw_waddr;
+wire        db_lw_ren, db_lw_rd_ack, db_lw_rd_word, db_lw_write;
+wire [31:0] db_lw_rdata, db_lw_wdata;
+wire  [3:0] db_lw_be;
+
+hps_lw_bridge hps_lw_bridge
+(
+	.clk(clk_100m),
+
+	.lw_raddr(db_lw_raddr),
+	.lw_ren(db_lw_ren),
+	.lw_rd_ack(db_lw_rd_ack),
+	.lw_rd_word(db_lw_rd_word),
+	.lw_rdata(db_lw_rdata),
+
+	.lw_waddr(db_lw_waddr),
+	.lw_write(db_lw_write),
+	.lw_wdata(db_lw_wdata),
+	.lw_be(db_lw_be)
+);
+
+// ring reader <-> injector (ram_clk domain; declared here, spliced at the
+// emu instantiation below)
+wire [28:0] cdr_ddr_address;
+wire  [7:0] cdr_ddr_burstcnt;
+wire        cdr_ddr_read, cdr_ddr_rdv, cdr_ddr_wait;
+
+// replay stream / credit tap toward the emu (ram_clk domain)
+wire [15:0] cdr_dout;
+wire        cdr_strobe, cdr_download, cdr_enable, cdr_credit;
+wire  [5:0] cdr_index;
+
+mister_cd_ring mister_cd_ring
+(
+	.clk(clk_100m),
+	.reset(reset),
+
+	.lw_raddr(db_lw_raddr),
+	.lw_ren(db_lw_ren),
+	.lw_rd_ack(db_lw_rd_ack),
+	.lw_rd_word(db_lw_rd_word),
+	.lw_rdata(db_lw_rdata),
+
+	.lw_waddr(db_lw_waddr),
+	.lw_write(db_lw_write),
+	.lw_wdata(db_lw_wdata),
+	.lw_be(db_lw_be),
+
+	.doorbell(doorbell_raise),
+
+	.clk_ddr(ram_clk),
+	.ddr_address(cdr_ddr_address),
+	.ddr_burstcnt(cdr_ddr_burstcnt),
+	.ddr_read(cdr_ddr_read),
+	.ddr_readdata(ram_readdata),
+	.ddr_readdatavalid(cdr_ddr_rdv),
+	.ddr_waitrequest(cdr_ddr_wait),
+
+	.cdr_dout(cdr_dout),
+	.cdr_strobe(cdr_strobe),
+	.cdr_index(cdr_index),
+	.cdr_download(cdr_download),
+	.cdr_enable(cdr_enable),
+	.cdr_credit_toggle(cdr_credit)
+);
+
+// the DDRAM_* splice: emu keeps its stock port protocol against these
+// wires; the injector arbitrates them with the ring reader onto sysmem
+// ram1.  ddram.sv and the emu ROM path are NOT edited (design section 5.2).
+wire [28:0] eram_address;
+wire  [7:0] eram_burstcount;
+wire        eram_waitrequest;
+wire        eram_readdatavalid;
+wire [63:0] eram_readdata;
+wire        eram_read;
+wire [63:0] eram_writedata;
+wire  [7:0] eram_byteenable;
+wire        eram_write;
+
+mister_ddr_injector ddr_injector
+(
+	.clk(ram_clk),
+
+	.emu_address(eram_address),
+	.emu_burstcount(eram_burstcount),
+	.emu_read(eram_read),
+	.emu_write(eram_write),
+	.emu_writedata(eram_writedata),
+	.emu_byteenable(eram_byteenable),
+	.emu_waitrequest(eram_waitrequest),
+	.emu_readdata(eram_readdata),
+	.emu_readdatavalid(eram_readdatavalid),
+
+	.ring_address(cdr_ddr_address),
+	.ring_burstcnt(cdr_ddr_burstcnt),
+	.ring_read(cdr_ddr_read),
+	.ring_waitrequest(cdr_ddr_wait),
+	.ring_readdatavalid(cdr_ddr_rdv),
+
+	.mem_address(ram_address),
+	.mem_burstcount(ram_burstcount),
+	.mem_read(ram_read),
+	.mem_write(ram_write),
+	.mem_writedata(ram_writedata),
+	.mem_byteenable(ram_byteenable),
+	.mem_waitrequest(ram_waitrequest),
+	.mem_readdata(ram_readdata),
+	.mem_readdatavalid(ram_readdatavalid)
+);
+
+`elsif MISTER_DOORBELL
 ////////////////////  DOORBELL PILOT (Wave-P G-F1)  ///////////////////
 // lwhps2fpga bridge (0xFF200000, 2 MB) + pilot doorbell register file,
 // both on clk_100m (h2f_user0_clk, SDC-constrained, always running).
@@ -1890,6 +2027,27 @@ emu emu
 
 	.ADC_BUS({ADC_SCK,ADC_SDO,ADC_SDI,ADC_CONVST}),
 
+`ifdef MISTER_CD_RING
+	// DDRAM port spliced through mister_ddr_injector (ring reader shares
+	// the ram1 master); protocol unchanged on the emu side of the splice
+	.DDRAM_CLK(ram_clk),
+	.DDRAM_ADDR(eram_address),
+	.DDRAM_BURSTCNT(eram_burstcount),
+	.DDRAM_BUSY(eram_waitrequest),
+	.DDRAM_DOUT(eram_readdata),
+	.DDRAM_DOUT_READY(eram_readdatavalid),
+	.DDRAM_RD(eram_read),
+	.DDRAM_DIN(eram_writedata),
+	.DDRAM_BE(eram_byteenable),
+	.DDRAM_WE(eram_write),
+
+	.CDR_DOUT(cdr_dout),
+	.CDR_STROBE(cdr_strobe),
+	.CDR_INDEX(cdr_index),
+	.CDR_DOWNLOAD(cdr_download),
+	.CDR_ENABLE(cdr_enable),
+	.CDR_CREDIT(cdr_credit),
+`else
 	.DDRAM_CLK(ram_clk),
 	.DDRAM_ADDR(ram_address),
 	.DDRAM_BURSTCNT(ram_burstcount),
@@ -1900,6 +2058,7 @@ emu emu
 	.DDRAM_DIN(ram_writedata),
 	.DDRAM_BE(ram_byteenable),
 	.DDRAM_WE(ram_write),
+`endif
 
 	.SDRAM_DQ(SDRAM_DQ),
 	.SDRAM_A(SDRAM_A),

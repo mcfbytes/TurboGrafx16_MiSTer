@@ -108,6 +108,21 @@ output [63:0] DDRAM_DIN,
 output  [7:0] DDRAM_BE,
 output        DDRAM_WE,
 
+`ifdef MISTER_CD_RING
+// CD-over-AXI ring replay stream (Wave-P milestone 1).  Records read out
+// of the DDR ring by sys/mister_cd_ring.v arrive here as the verbatim
+// legacy download image, one paced 16-bit word per strobe, framed by
+// CDR_DOWNLOAD with the legacy io index on CDR_INDEX.  All inputs are in
+// the DDRAM_CLK (clk_ram) domain; the core re-times them to clk_sys.
+// CDR_CREDIT carries the CD_DATA_END credit event back as a toggle.
+input  [15:0] CDR_DOUT,
+input         CDR_STROBE,
+input   [5:0] CDR_INDEX,
+input         CDR_DOWNLOAD,
+input         CDR_ENABLE,
+output        CDR_CREDIT,
+`endif
+
 //SDRAM interface with lower latency
 output        SDRAM_CLK,
 output        SDRAM_CKE,
