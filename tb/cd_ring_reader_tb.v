@@ -553,6 +553,7 @@ localparam [20:0] A_TSHEAD  = 21'h00112C;
 localparam [20:0] A_SUM     = 21'h001134;
 localparam [20:0] A_ERRS    = 21'h001138;
 localparam [20:0] A_ID      = 21'h00113C;
+localparam [20:0] A_DIAG    = 21'h001140;
 
 integer wd;
 `define WATCHDOG(cond, what) \
@@ -759,6 +760,7 @@ reg [31:0] s_reqlba, s_reqcnt, s_gen;
 reg  [7:0] s_errtmo;
 integer    s_trunc;
 integer    c8b_armed = 0;
+integer    c9_drain_seen = 0;
 reg        c8b_trace = 1'b0;
 
 // waveform evidence: +vcd dumps ONLY the C8b window (fire + recovery)
@@ -1127,11 +1129,16 @@ initial begin
 	// must return the pre-fire mirror (no HEAD write is issued in between).
 	// Recovery is detected on the SKIP's tail step -- monotonic, unmissable --
 	// not on E_IDLE, which the next backlog record vacates within a cycle.
+	// DIAG is polled alongside: the wedge must be VISIBLE from the ARM while
+	// it is happening (the CDR-H1 lesson) -- estate == E_DRAIN must show.
+	c9_drain_seen = 0;
 	i = 0;
 	while (dut.tail !== (s_tail + 16'd1) && i < 3000) begin
 		i = i + 1;
 		axi_rd_stall(A_HEAD, i & 3);
 		chk_eq(rd_data, {16'd0, s_head}, "C8b: HEAD exact across the watchdog fire");
+		axi_rd(A_DIAG);
+		if (rd_data[3:0] === 4'd5) c9_drain_seen = c9_drain_seen + 1;
 	end
 	check(dut.tail === (s_tail + 16'd1), "C8b: watchdog skipped the damaged record");
 	check(i > 0, "C8b: HEAD was actually polled across the fire");
@@ -1159,11 +1166,28 @@ initial begin
 	axi_rd(A_ERRS);
 	chk_eq(rd_data, 32'h0100_0000, "C8: exactly the one injected timeout counted");
 
+	// -------------------------------------------------------------- C9
+	// DIAG observability (0x1140): the register the CDR-H1 investigation
+	// did not have.  During the C8b wedge the poll loop above must have
+	// SEEN the reader parked in E_DRAIN from the bus; here the settled
+	// word decodes exactly -- estate idle, pstate idle, wd_fires counting
+	// the one drain-watchdog fire and NOT the C4 header/data timeouts
+	// (err_tmo aggregates those; wd_fires must not).
+	$display("C9: DIAG observability (wedge seen from the bus %0d times)...", c9_drain_seen);
+	check(c9_drain_seen > 0, "C9: E_DRAIN was READABLE from the ARM during the wedge");
+	axi_rd(A_DIAG);
+	chk_eq(rd_data, 32'h0000_0100, "C9: DIAG idle: estate 0, pstate 0, wd_fires 1");
+	axi_rd(21'h001144);
+	chk_eq(rd_data, 32'hDEADBEEF, "C9: 0x1144 stays unclaimed (H-1 default)");
+	axi_rd(A_ID);
+	chk_eq(rd_data, 32'h43445231, "C9: ID neighbor intact beside DIAG");
+
 	// SUM_CLR clears the oracle and the fault counters
 	axi_wr(A_CTRL, 32'h0000_0003);
 	repeat (60) @(negedge clk);
 	axi_rd(A_SUM);  chk_eq(rd_data, 32'd0, "SUM_CLR clears SUM");
 	axi_rd(A_ERRS); chk_eq(rd_data, 32'd0, "SUM_CLR clears ERRS");
+	axi_rd(A_DIAG); chk_eq(rd_data, 32'd0, "SUM_CLR clears wd_fires (C9)");
 
 	if (errors == 0)
 		$display("READER-TB: PASS (%0d checks, %0d records replayed byte-exact, %0d emu reads routed)",

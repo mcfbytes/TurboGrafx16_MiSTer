@@ -469,6 +469,15 @@ initial begin
 	axi_rd(21'h1FFFFC); chk_eq(rd_data, DFLT, "R5: last window word answers");
 	axi_wr(21'h000010, 32'h12345678);   // unclaimed write must complete (B resp)
 	axi_wr(21'h1FFFF0, 32'h87654321);
+	// DIAG (0x1140): claimed by the ring block one word past the token
+	// window (map note in mister_cd_ring.v).  Idle and no ring activity in
+	// this TB: estate/pstate/wd_fires all zero.  The claim is ONE word --
+	// its neighbour stays H-1 default -- and DIAG is read-only: a write to
+	// it completes (H-1) and commits nothing.
+	axi_rd(21'h001140); chk_eq(rd_data, 32'h0000_0000, "R5: DIAG answers, idle-zero");
+	axi_rd(21'h001144); chk_eq(rd_data, DFLT, "R5: 0x1144 beyond DIAG stays DEADBEEF");
+	axi_wr(21'h001140, 32'hFFFFFFFF);
+	axi_rd(21'h001140); chk_eq(rd_data, 32'h0000_0000, "R5: DIAG write commits nothing");
 
 	// R7b: reset semantics
 	axi_wr(A_HEAD, 32'h0000_00AA);

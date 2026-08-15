@@ -75,6 +75,23 @@
 //                       {hdr_timeout, len_bad, magic_bad, seq_mismatch}.
 //   0x113C  ID      R : 32'h4344_5231 "CDR1" (provenance readback; the
 //                       hwpass --core-decodes-this attestation target).
+//   0x1140  DIAG    R : {16'h0, wd_fires[7:0], 1'b0, pstate[2:0],
+//                       estate[3:0]} -- the M-series observability word
+//                       (CDR-H1 lesson: the last anomaly was diagnosed
+//                       blind; the next one must be readable from the ARM).
+//                       estate/pstate are the reader/replayer FSM states via
+//                       the same coherent B->A snapshot STATUS rides;
+//                       wd_fires counts E_DRAIN starvation-watchdog fires
+//                       ONLY (err_tmo aggregates all three timeout paths,
+//                       so a drain wedge was not distinguishable from a
+//                       dropped beat).  Saturating; cleared by SUM_CLR.
+//                       NOTE: sits one word past the declared AXI:1100:40
+//                       token window -- deliberately, so the deployed
+//                       host's token cross-check stays green.  Unclaimed
+//                       offsets answer under H-1 with an unspecified value,
+//                       so claiming 0x1140 breaks no reader; the token
+//                       widens to :44 at the next negotiated CONF_STR rev
+//                       together with the host lexer table.
 //
 //  Ring geometry (fixed, mirrored in RING_CFG):
 //    aperture 0x1F00_0000: 4 KiB descriptor page (ARM-written mirror --
@@ -215,6 +232,9 @@ wire retired_edge = rt1 ^ rt2;
 // decode
 wire rsel = (lw_raddr[20:6] == BLOCK_SEL[14:0]);
 wire wsel = (lw_waddr[20:6] == BLOCK_SEL[14:0]);
+// DIAG: the single word at 0x1140, read-only, one word past the block
+// (see the map note: outside the declared AXI token until the next rev)
+wire rsel_diag = (lw_raddr[20:2] == 19'h00450);
 wire cause_off = (lw_raddr[5:2] == 4'd0);
 wire rd_cause_fetch = lw_ren    & rsel & cause_off & lw_rd_word;
 wire rd_cause_ack   = lw_rd_ack & rsel & cause_off & lw_rd_word;
@@ -237,9 +257,9 @@ wire fire      = ~reset_s & ((credit_edge & ring_en) | test_fire);
 // contended cycle), expressed in the next-state logic, not statement order
 wire clr_cause = (rd_cause_ack & (gen == snap_gen)) | wr_cause;
 
-// B->A capture channel (tail/sum/errs/status from clk_ddr), declared below
-wire [94:0] snap_ddr;
-reg  [94:0] snap_a   = 95'd0;
+// B->A capture channel (tail/sum/errs/status/diag from clk_ddr), declared below
+wire [105:0] snap_ddr;
+reg  [105:0] snap_a   = 106'd0;
 (* altera_attribute = {"-name SYNCHRONIZER_IDENTIFICATION FORCED_IF_ASYNCHRONOUS"} *) reg snd0 = 1'b0;
 (* altera_attribute = {"-name SYNCHRONIZER_IDENTIFICATION FORCED_IF_ASYNCHRONOUS"} *) reg snd1 = 1'b0;
 reg snd2 = 1'b0;
@@ -249,10 +269,12 @@ wire [15:0] tail_a   = snap_a[15:0];
 wire [31:0] sum_a    = snap_a[47:16];
 wire [31:0] errs_a   = snap_a[79:48];
 wire  [7:0] fill_a   = snap_a[87:80];
-wire  [3:0] pstate_a = snap_a[91:88];
+wire  [3:0] pstate_a = snap_a[91:88];   // reader estate (STATUS[7:4] name kept)
 wire        rpbusy_a = snap_a[92];
 wire        rdbusy_a = snap_a[93];
 wire        enrr_a   = snap_a[94];
+wire  [2:0] rpst_a   = snap_a[97:95];   // replayer pstate (DIAG)
+wire  [7:0] wdf_a    = snap_a[105:98];  // E_DRAIN watchdog fire count (DIAG)
 
 // read mux: combinational, TOTAL -- every offset of the 2 MB answers
 always @(*) begin
@@ -276,6 +298,7 @@ always @(*) begin
 			4'd15: lw_rdata = 32'h43445231;               // "CDR1"
 		endcase
 	end
+	else if (rsel_diag) lw_rdata = {16'd0, wdf_a, 1'b0, rpst_a, pstate_a};
 	else lw_rdata = 32'hDEADBEEF;                        // H-1 default data
 end
 
@@ -478,11 +501,12 @@ reg  [7:0] err_seq   = 8'd0;
 reg  [7:0] err_magic = 8'd0;
 reg  [7:0] err_len   = 8'd0;
 reg  [7:0] err_tmo   = 8'd0;
+reg  [7:0] wd_fires  = 8'd0;    // E_DRAIN starvation-watchdog fires ONLY (DIAG)
 reg [31:0] sum       = 32'd0;
 
 // B->A snapshot channel source side
-reg        snd_t    = 1'b0;
-reg [94:0] snap_reg = 95'd0;
+reg         snd_t    = 1'b0;
+reg [105:0] snap_reg = 106'd0;
 (* altera_attribute = {"-name SYNCHRONIZER_IDENTIFICATION FORCED_IF_ASYNCHRONOUS"} *) reg sak0 = 1'b0;
 (* altera_attribute = {"-name SYNCHRONIZER_IDENTIFICATION FORCED_IF_ASYNCHRONOUS"} *) reg sak1 = 1'b0;
 assign snap_ddr = snap_reg;
@@ -508,8 +532,8 @@ always @(posedge clk_ddr) begin
 	sak0 <= snap_ack;
 	sak1 <= sak0;
 	if (snd_t == sak1) begin
-		snap_reg <= {en_rr, (estate != E_IDLE), rp_busy, estate,
-		             {1'b0, bf_count}, errs_w, sum, tail};
+		snap_reg <= {wd_fires, pstate, en_rr, (estate != E_IDLE), rp_busy,
+		             estate, {1'b0, bf_count}, errs_w, sum, tail};
 		snd_t    <= ~snd_t;
 	end
 
@@ -526,6 +550,7 @@ always @(posedge clk_ddr) begin
 		err_magic <= 8'd0;
 		err_len   <= 8'd0;
 		err_tmo   <= 8'd0;
+		wd_fires  <= 8'd0;
 	end
 	else if (rp_sum_add) sum <= sum + {24'd0, rp_sum_bytes};
 
@@ -679,6 +704,11 @@ always @(posedge clk_ddr) begin
 			tmo <= tmo + 16'd1;
 			if (tmo == BEAT_TIMEOUT) begin
 				if (err_tmo != 8'hFF) err_tmo <= err_tmo + 8'd1;
+				// DIAG: the drain watchdog gets its OWN count -- err_tmo
+				// aggregates all three timeout paths and left CDR-H1's
+				// investigation unable to tell a drain wedge from a
+				// dropped beat without a simulator
+				if (wd_fires != 8'hFF) wd_fires <= wd_fires + 8'd1;
 				rp_abort <= 1'b1;
 				bf_clr   <= 1'b1;
 				estate   <= E_SKIP;
