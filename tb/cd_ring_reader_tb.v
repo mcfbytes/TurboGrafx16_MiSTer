@@ -59,6 +59,27 @@
 //       desync directly and asserts the ring RECOVERS -- err_tmo counts and
 //       TAIL advances -- where it used to park in E_DRAIN forever with every
 //       error counter reading zero.
+//   C8  CDR-H1 reproduction hunt (M-SERIES SESSION 1): the cd-serve --bench
+//       traffic pattern, driven at the AXI boundary exactly as the host
+//       drives it -- per iteration one TAIL read (randomized RREADY stall),
+//       the host-side modular ring-full predicate on a LOCAL head mirror,
+//       then either a counted-and-skipped full-ring iteration (NO fabric
+//       access but the TAIL read, like publish()'s early return) or a
+//       back-to-back slot write + HEAD delivery store at bus speed; host
+//       pauses between bursts.  EVERY iteration reads HEAD back (the read
+//       the real bench never performs) and requires the exact written
+//       mirror -- never 0, never stale -- while the reader FSM is hammered
+//       through E_DATA/E_DRAIN by the backlog.  A stalled R beat must hold
+//       RDATA stable for every stall cycle (the AXI hold rule the bridge's
+//       rdata_q register implements).
+//   C8b the E_DRAIN watchdog fired UNDER the bench load (the CDR-H1 prime
+//       suspect), with a scoreboard on everything the watchdog is allowed
+//       to touch: before the fire, snapshot head/ring_en/pending/req_lba/
+//       req_cnt/gen; after recovery, all must be UNCHANGED, tail advanced
+//       by exactly the one skipped record, err_tmo counted -- and HEAD
+//       reads back the mirror on every poll across the fire.  A watchdog
+//       that cleared more than the drain pipeline (replayer + beat FIFO)
+//       fails this leg by construction.
 //============================================================================
 
 `timescale 1ns/1ps
@@ -565,6 +586,41 @@ task axi_rd;
 	end
 endtask
 
+// axi_rd with a deliberate RREADY stall: RVALID is left waiting `stall'
+// cycles before the accepting handshake, and RDATA must hold BIT-EXACT for
+// every one of them (AXI A3.2.1: transfer information must remain stable
+// until the handshake).  This is the host-pause/backpressure shape of the
+// --bench run: the A9 read is in flight, the response sits on the bus.
+reg [31:0] rd_hold;
+integer    rd_stall_i;
+task axi_rd_stall;
+	input [20:0] addr;
+	input integer stall;
+	begin
+		@(negedge clk);
+		araddr  = addr; arlen = 4'd0; arsize = 3'd2; arburst = 2'b01;
+		arid    = arid + 12'd1;
+		arvalid = 1'b1;
+		`WATCHDOG(!arready, "ARREADY")
+		@(posedge clk); #1 arvalid = 1'b0;
+		@(negedge clk);
+		`WATCHDOG(!rvalid, "RVALID")
+		rd_hold = rdata;
+		for (rd_stall_i = 0; rd_stall_i < stall; rd_stall_i = rd_stall_i + 1) begin
+			@(negedge clk);
+			checks = checks + 1;
+			if (rdata !== rd_hold) begin
+				errors = errors + 1;
+				$display("FAIL @%0t: RDATA moved under a stalled RREADY (%08x -> %08x)",
+				         $time, rd_hold, rdata);
+			end
+		end
+		rready  = 1'b1;
+		rd_data = rdata;
+		@(posedge clk); #1 rready = 1'b0;
+	end
+endtask
+
 task axi_wr;
 	input [20:0] addr;
 	input [31:0] data;
@@ -686,6 +742,41 @@ integer i;
 reg [31:0] v0, ts_req, ts_head;
 integer    c7d_done = 0;
 reg  [7:0] c7d_cnt  = 8'd0;
+
+// C8 bench-model state (mirrors cd-serve --bench: hwpass/src/cdring.cpp)
+localparam integer C8_REPS = 120;
+integer    c8_skips     = 0;    // == run.ring_full_skips
+integer    c8_published = 0;    // == run.sectors_served
+integer    c8_polls     = 0;    // HEAD readback monitor samples
+reg [15:0] c8_tail;
+reg [15:0] c8_used;
+integer    c8_j;
+// C8b watchdog scoreboard (direct-peek snapshots, clk domain)
+reg [15:0] s_head;
+reg [15:0] s_tail;
+reg        s_ren, s_pend;
+reg [31:0] s_reqlba, s_reqcnt, s_gen;
+reg  [7:0] s_errtmo;
+integer    s_trunc;
+integer    c8b_armed = 0;
+reg        c8b_trace = 1'b0;
+
+// waveform evidence: +vcd dumps ONLY the C8b window (fire + recovery)
+reg vcd_armed = 1'b0;
+initial begin
+	if ($test$plusargs("vcd")) begin
+		$dumpfile("cdrh1_c8b.vcd");
+		$dumpvars(0, cd_ring_reader_tb.dut);
+		$dumpvars(0, cd_ring_reader_tb.adapter);
+		$dumpoff;
+		vcd_armed = 1'b1;
+	end
+end
+
+// C8b estate transition trace: the waveform-level narrative in the log
+always @(dut.estate) if (c8b_trace)
+	$display("  C8b @%0t estate -> %0d (tmo=%0d err_tmo=%0d head=%04x tail=%04x pstate=%0d)",
+	         $time, dut.estate, dut.tmo, dut.err_tmo, dut.head, dut.tail, dut.pstate);
 
 initial begin
 	$display("== cd_ring_reader_tb ==");
@@ -927,6 +1018,140 @@ initial begin
 	$display("C7a: accepted bursts credit-checked: %0d (straggler-on-accept cycles: %0d)",
 	         c7_credits, c7_coincide);
 	check(c7_credits > 50, "C7a: the credit monitor actually ran");
+
+	// -------------------------------------------------------------- C8
+	// CDR-H1 reproduction hunt: the cd-serve --bench traffic pattern.
+	// Same per-iteration sequence as CdRingWriter::publish() + the bench
+	// loop (greenfield/tools/hwpass): TAIL read first, host-side modular
+	// ring-full predicate on the LOCAL head mirror, counted-and-skipped on
+	// FULL (no slot write, no HEAD store -- the early return), otherwise
+	// slot write + HEAD delivery store back-to-back at bus speed.  2050-byte
+	// data-class records only, the bench record shape.  On TOP of the
+	// pattern (the read the real bench never performs) HEAD is read back
+	// every iteration and must be the exact written mirror.
+	$display("C8: BENCH traffic pattern (CDR-H1 hunt: %0d reps at bus speed)...", C8_REPS);
+	axi_wr(A_CTRL, 32'h0000_0003);          // re-arm + clear oracle/faults
+	repeat (60) @(negedge clk);
+	c8_skips = 0; c8_published = 0; c8_polls = 0;
+	for (i = 0; i < C8_REPS; i = i + 1) begin
+		// host pause between bursts (~30 us of nothing on the bus)
+		if ((i % 24) == 23) repeat (3000) @(negedge clk);
+		// one LW TAIL read -- publish() reads TAIL FIRST -- under a
+		// randomized RREADY stall (0..7 cycles of held response)
+		axi_rd_stall(A_TAIL, $random(g_seed) & 7);
+		c8_tail = rd_data[15:0];
+		c8_used = head_v[15:0] - c8_tail;   // cd_ring_used: modular uint16
+		if (c8_used >= 16'd16) begin
+			// cd_ring_full -> CdPublishState::RingFull: counted, skipped,
+			// NOTHING ELSE TOUCHED (publish()'s early return does not write
+			// the slot, does not write HEAD -- and does not read it either)
+			c8_skips = c8_skips + 1;
+		end
+		else begin
+			publish(6'd2, 16'd2050);        // slot write + HEAD store, no wait
+			c8_published = c8_published + 1;
+		end
+		// the HEAD readback monitor: the register must hold the mirror
+		// bit-exact through the hammering -- reader mid-burst, ring full,
+		// stalls, pauses, all of it
+		axi_rd_stall(A_HEAD, $random(g_seed) & 3);
+		c8_polls = c8_polls + 1;
+		if (rd_data !== (head_v & 32'h0000FFFF)) begin
+			errors = errors + 1;
+			$display("FAIL @%0t: C8 HEAD readback %08x != mirror %04x (CDR-H1 shape%0s)",
+			         $time, rd_data, head_v[15:0],
+			         (rd_data == 32'd0) ? " -- READS ZERO" : "");
+		end
+		checks = checks + 1;
+	end
+	check(c8_skips >= 10, "C8: ring-full actually happened (the bench condition)");
+	check(c8_published >= 16, "C8: publishes actually outran the drain");
+	$display("C8: %0d published, %0d counted-and-skipped, %0d HEAD readbacks all exact",
+	         c8_published, c8_skips, c8_polls);
+
+	// while the backlog is still draining: a burst of back-to-back HEAD
+	// reads with the reader FSM mid-record (bus-speed hammering, no gaps)
+	i = 0;
+	while (dut.estate !== 4'd4 && i < 100000) begin i = i + 1; @(posedge clk_ram); end
+	check(i < 100000, "C8: caught the reader in E_DATA for the hammer burst");
+	for (c8_j = 0; c8_j < 8; c8_j = c8_j + 1) begin
+		axi_rd(A_HEAD);
+		chk_eq(rd_data, head_v & 32'h0000FFFF, "C8: HEAD exact under back-to-back reads");
+	end
+
+	// -------------------------------------------------------------- C8b
+	// The prime CDR-H1 suspect, fired for real UNDER the bench load: force
+	// the E_DRAIN starvation watchdog (the C7b injection) while the backlog
+	// drains, and scoreboard everything the watchdog is allowed to touch.
+	// The drain pipeline is the replayer + the beat FIFO + the skipped
+	// record's tail step + err_tmo.  head/ring_en/pending/req_lba/req_cnt/
+	// gen are NOT the drain pipeline and must come through bit-exact.
+	$display("C8b: E_DRAIN watchdog under bench load...");
+	c8b_armed = 0;
+	i = 0;
+	while (!c8b_armed && i < 400000) begin
+		@(posedge clk_ram); i = i + 1;
+		if (dut.estate === 4'd4 && dut.exp_beats !== 9'd0) begin
+			// clean sample point, then re-verify and fire in ZERO sim time so
+			// no clock edge can move the FSM between the check and the force
+			@(negedge clk);
+			if (dut.estate === 4'd4 && dut.exp_beats !== 9'd0) begin
+				s_head   = dut.head;    s_tail   = dut.tail;
+				s_ren    = dut.ring_en; s_pend   = dut.pending;
+				s_reqlba = dut.req_lba; s_reqcnt = dut.req_cnt;
+				s_gen    = dut.gen;     s_errtmo = dut.err_tmo;
+				s_trunc  = truncated_seen;
+				expect_truncated = 1'b1;
+				c8b_trace = 1'b1;
+				if (vcd_armed) $dumpon;
+				$display("  C8b @%0t INJECT: erase exp_beats=%0d (head=%04x tail=%04x ring_en=%b)",
+				         $time, dut.exp_beats, s_head, s_tail, s_ren);
+				c7_inject = 1'b1;
+				force dut.exp_beats = 9'd0;
+				c8b_armed = 1;
+			end
+		end
+	end
+	check(c8b_armed == 1, "C8b: reached E_DATA with beats outstanding");
+	@(posedge clk_ram); @(posedge clk_ram);
+	release dut.exp_beats;
+	@(posedge clk_ram);
+	c7_inject = 1'b0;
+	// poll HEAD the whole way through the fire and the recovery: every read
+	// must return the pre-fire mirror (no HEAD write is issued in between).
+	// Recovery is detected on the SKIP's tail step -- monotonic, unmissable --
+	// not on E_IDLE, which the next backlog record vacates within a cycle.
+	i = 0;
+	while (dut.tail !== (s_tail + 16'd1) && i < 3000) begin
+		i = i + 1;
+		axi_rd_stall(A_HEAD, i & 3);
+		chk_eq(rd_data, {16'd0, s_head}, "C8b: HEAD exact across the watchdog fire");
+	end
+	check(dut.tail === (s_tail + 16'd1), "C8b: watchdog skipped the damaged record");
+	check(i > 0, "C8b: HEAD was actually polled across the fire");
+	if (vcd_armed) $dumpoff;
+	c8b_trace = 1'b0;
+	// the scoreboard: the watchdog cleared the drain pipeline and NOTHING else
+	@(negedge clk);
+	chk_eq({16'd0, dut.head},  {16'd0, s_head},  "C8b: head UNTOUCHED by the watchdog");
+	check(dut.ring_en === s_ren,      "C8b: ring_en untouched");
+	check(dut.pending === s_pend,     "C8b: pending untouched");
+	chk_eq(dut.req_lba, s_reqlba,     "C8b: req_lba unstepped (skip is not a retire)");
+	chk_eq(dut.req_cnt, s_reqcnt,     "C8b: req_cnt unstepped (skip is not a retire)");
+	chk_eq(dut.gen,     s_gen,        "C8b: gen untouched");
+	check(dut.err_tmo === s_errtmo + 8'd1, "C8b: the fire is COUNTED in err_tmo");
+	$display("  C8b @%0t RECOVERED: head=%04x tail=%04x err_tmo=%0d (was %0d)",
+	         $time, dut.head, dut.tail, dut.err_tmo, s_errtmo);
+	// let the short record close, then drain the rest of the bench backlog
+	i = 0;
+	while (truncated_seen == s_trunc && i < 20000) begin i = i + 1; @(negedge clk); end
+	check(truncated_seen == s_trunc + 1, "C8b: damaged record delivered SHORT, then closed");
+	expect_truncated = 1'b0;
+	wait_drained(8000); wait_consumed(400);
+	axi_rd(A_HEAD);
+	chk_eq(rd_data, head_v & 32'h0000FFFF, "C8: HEAD exact after full drain");
+	axi_rd(A_ERRS);
+	chk_eq(rd_data, 32'h0100_0000, "C8: exactly the one injected timeout counted");
 
 	// SUM_CLR clears the oracle and the fault counters
 	axi_wr(A_CTRL, 32'h0000_0003);
