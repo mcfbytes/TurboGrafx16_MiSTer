@@ -90,6 +90,15 @@
 //       mutation-found gap: without this leg a wd_fires wired to every
 //       timeout path survived the suite -- no other leg fires the
 //       E_DATA site at all).
+//   C10 adversarial re-check of the pass-2 retire path (independent review).
+//       C10b the predicate is on the WHOLE header index byte.  The host's
+//            normative rule is `io_index == 2' over the full uint8_t
+//            (cdring.h cd_record_is_data_class); the fabric compared
+//            hdr_index[5:0], so a header index byte of 0x42 -- not index 2
+//            by the rule that governs the ARM's own accounting -- stepped
+//            REQ_LBA/REQ_CNT.  Replay is 6-bit by construction (cdr_index
+//            is 6 bits, and the tap routes it), so the record still plays
+//            byte-exact down the data path; only the credit pair is wrong.
 //============================================================================
 
 `timescale 1ns/1ps
@@ -763,6 +772,10 @@ reg [15:0] c8_tail;
 reg [15:0] c8_used;
 integer    c8_j;
 // C8b watchdog scoreboard (direct-peek snapshots, clk domain)
+// C10 adversarial-leg scratch (independent pass-2 re-check)
+integer    c10_slot;
+reg [31:0] c10_lba, c10_cnt, c10_errs;
+
 reg [15:0] s_head;
 reg [15:0] s_tail;
 reg        s_ren, s_pend;
@@ -1273,6 +1286,38 @@ initial begin
 	wait_drained(3000); wait_consumed(100);
 	axi_rd(A_DIAG);
 	chk_eq(rd_data, 32'd0, "C9b: wd_fires still 0 after recovery");
+
+	// ------------------------------------------------------------- C10b
+	// The predicate is on the WHOLE header index byte.  hdr[39:32] is the
+	// host's uint8_t io_index, and the host's normative data-class rule
+	// (cdring.h cd_record_is_data_class) compares all eight bits.  A header
+	// index byte of 0x42 has bit 6 set: it is not index 2 to the ARM, so the
+	// ARM does not count it -- and the fabric must not either, or the two
+	// ends disagree about what a served sector is, which is the exact class
+	// of drift OPEN-CDR-12 exists to close.  Replay is unaffected: cdr_index
+	// is 6 bits by construction and the tap still routes it to the data
+	// select, so the record must arrive byte-exact.
+	$display("C10b: predicate uses the FULL index byte (0x42 is not index 2)...");
+	// seed the pair rather than inheriting it: a REQ_CNT left at zero by the
+	// C7c clamp leg would make "does not decrement" pass for the wrong reason
+	axi_wr(A_REQLBA, 32'h0000_1500);
+	axi_wr(A_REQCNT, 32'd7);
+	repeat (20) @(negedge clk);
+	axi_rd(A_REQLBA); c10_lba  = rd_data;
+	axi_rd(A_REQCNT); c10_cnt  = rd_data;
+	axi_rd(A_ERRS);   c10_errs = rd_data;   // C9b's two timeouts still stand here
+	write_slot(6'd2, 16'd2050, head_v[15:0], MAGIC, 16'd2050, 1'b1);
+	c10_slot = head_v & 15;
+	ddr_mem[(c10_slot + 1) * 512][39:32] = 8'h42;   // index byte, bit 6 set
+	head_v = head_v + 1;
+	axi_wr(A_HEAD, head_v & 32'h0000FFFF);
+	wait_drained(8000); wait_consumed(200);
+	axi_rd(A_REQLBA);
+	chk_eq(rd_data, c10_lba, "C10b: index byte 0x42 does NOT step REQ_LBA");
+	axi_rd(A_REQCNT);
+	chk_eq(rd_data, c10_cnt, "C10b: index byte 0x42 does NOT decrement REQ_CNT");
+	axi_rd(A_ERRS);
+	chk_eq(rd_data, c10_errs, "C10b: ...and it is not a fault either -- it replayed clean");
 
 	if (errors == 0)
 		$display("READER-TB: PASS (%0d checks, %0d records replayed byte-exact, %0d emu reads routed)",

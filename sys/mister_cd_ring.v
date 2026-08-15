@@ -57,7 +57,11 @@
 //                       design section 2 rule, already normative host-side)
 //                       -- an index-2 record of any other length (status
 //                       12 / dirinfo 6 shapes ride index 2 too) replays
-//                       but does NOT step the request pair.
+//                       but does NOT step the request pair.  The index
+//                       test is on the FULL header index byte, the same
+//                       eight bits the host's cd_record_is_data_class()
+//                       compares; the 6-bit cdr_index the replay path
+//                       carries is a routing width, not the rule.
 //   0x1120  REQ_CNT RW: ARM seeds; fabric decrements per data record
 //                       retired.  Together the pair makes the credit
 //                       self-describing and turns a lost-credit stall into
@@ -645,7 +649,16 @@ always @(posedge clk_ddr) begin
 			// counts a sector against REQ_LBA/REQ_CNT.  Index-2 records
 			// of other lengths (status/dirinfo ride index 2) replay
 			// identically but retire without stepping the request pair.
-			rec_is_data <= (hdr_index[5:0] == 6'd2) && (hdr_len == DATA_LEN);
+			//
+			// The index test is on the WHOLE header byte, not the six bits
+			// the replay path uses.  hdr[39:32] is the host's uint8_t
+			// io_index and cd_record_is_data_class() compares all eight of
+			// them; comparing hdr_index[5:0] made 0x42/0x82/0xC2 data-class
+			// to the fabric and not to the ARM, which is the two ends
+			// disagreeing about what a served sector is -- the exact drift
+			// OPEN-CDR-12 closes.  rp_index stays 6-bit: cdr_index is 6 bits
+			// wide and the tap routes on it, so REPLAY is unchanged.
+			rec_is_data <= (hdr_index == 8'd2) && (hdr_len == DATA_LEN);
 			tmo        <= 16'd0;
 			estate     <= E_DATA;
 		end
