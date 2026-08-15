@@ -839,16 +839,22 @@ initial begin
 	check(ts_head - ts_req < 32'd100000, "C2: TSTAMP delta sane (<1ms)");
 	wait_drained(3000); wait_consumed(100);
 
-	// C3: REQ_LBA/REQ_CNT stepping
+	// C3: REQ_LBA/REQ_CNT stepping -- OPEN-CDR-12 predicate: data-class is
+	// index 2 AND byte_len 2050 (the cooked-sector image), the same rule the
+	// host applies.  Index-2 records of OTHER lengths (the status-12 and
+	// dirinfo-6 shapes ride index 2, and 2354 is the sharp CDDA-length
+	// counterexample) replay byte-exact but must NOT step the request pair.
 	$display("C3: REQ stepping...");
 	axi_wr(A_REQLBA, 32'd1000);
 	axi_wr(A_REQCNT, 32'd5);
-	publish(6'd2, 16'd2050);
-	publish(6'd3, 16'd100);      // non-data: must NOT step
-	publish(6'd2, 16'd12);
-	wait_drained(4000); wait_consumed(100);
-	axi_rd(A_REQLBA); chk_eq(rd_data, 32'd1002, "C3: REQ_LBA += data records");
-	axi_rd(A_REQCNT); chk_eq(rd_data, 32'd3,    "C3: REQ_CNT -= data records");
+	publish(6'd2, 16'd2050);     // data-class: steps
+	publish(6'd3, 16'd100);      // non-data index: must NOT step
+	publish(6'd2, 16'd12);       // index 2, status-shape length: must NOT step
+	publish(6'd2, 16'd2354);     // index 2, CDDA-shape length: must NOT step
+	publish(6'd2, 16'd2050);     // data-class again: steps
+	wait_drained(8000); wait_consumed(200);
+	axi_rd(A_REQLBA); chk_eq(rd_data, 32'd1002, "C3: REQ_LBA += data-class records ONLY");
+	axi_rd(A_REQCNT); chk_eq(rd_data, 32'd3,    "C3: REQ_CNT -= data-class records ONLY");
 
 	// C4: fault legs -- counted, skipped, recovered
 	$display("C4: fault legs...");

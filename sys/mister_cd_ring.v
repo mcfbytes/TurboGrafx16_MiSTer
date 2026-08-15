@@ -52,7 +52,12 @@
 //                       busy, [7:4] reader FSM state, [15:8] beat-FIFO
 //                       fill, [31:16] records retired (== TAIL low 16).
 //   0x111C  REQ_LBA RW: ARM seeds at READ6 grant; fabric increments by 1
-//                       per data-class (index 2) record retired.
+//                       per data-class record retired.  Data-class is
+//                       index == 2 AND byte_len == 2050 (OPEN-CDR-12: the
+//                       design section 2 rule, already normative host-side)
+//                       -- an index-2 record of any other length (status
+//                       12 / dirinfo 6 shapes ride index 2 too) replays
+//                       but does NOT step the request pair.
 //   0x1120  REQ_CNT RW: ARM seeds; fabric decrements per data record
 //                       retired.  Together the pair makes the credit
 //                       self-describing and turns a lost-credit stall into
@@ -163,6 +168,8 @@ end
 localparam [15:0] BLOCK_SEL   = 16'h0044;   // byte 0x1100 >> 6: claims 0x1100..0x113F
 localparam [15:0] REC_MAGIC   = 16'hCD5A;
 localparam [15:0] MAX_LEN     = 16'd2354;
+localparam [15:0] DATA_LEN    = 16'd2050;   // the cooked-sector image: 2-byte
+                                            // {DM,len} core header + 2048
 localparam [15:0] BLK_PAYLOAD = 16'h8105;   // valid|count 1|blksz 2^11|slot 1|op read
 
 // ring window in 64-bit-beat coordinates
@@ -407,6 +414,7 @@ localparam [3:0] E_SKIP    = 4'd7;
 reg  [3:0] estate    = E_IDLE;
 reg [15:0] tail      = 16'd0;   // free-running consumer index
 reg [63:0] hdr       = 64'd0;
+reg        rec_is_data = 1'b0;  // OPEN-CDR-12: latched at E_CHECK-good
 reg [15:0] retry     = 16'd0;
 reg  [8:0] beats_left= 9'd0;
 reg [28:0] beat_addr = 29'd0;
@@ -607,6 +615,12 @@ always @(posedge clk_ddr) begin
 			rp_start   <= 1'b1;
 			rp_words   <= hdr_len[12:1];
 			rp_index   <= hdr_index[5:0];
+			// OPEN-CDR-12: data-class is index 2 AND the cooked-sector
+			// length, exactly the predicate the host applies before it
+			// counts a sector against REQ_LBA/REQ_CNT.  Index-2 records
+			// of other lengths (status/dirinfo ride index 2) replay
+			// identically but retire without stepping the request pair.
+			rec_is_data <= (hdr_index[5:0] == 6'd2) && (hdr_len == DATA_LEN);
 			tmo        <= 16'd0;
 			estate     <= E_DATA;
 		end
@@ -674,7 +688,7 @@ always @(posedge clk_ddr) begin
 
 	E_RETIRE: begin
 		tail <= tail + 16'd1;
-		if (rp_index == 6'd2) rt_t <= ~rt_t;   // data-class record retired
+		if (rec_is_data) rt_t <= ~rt_t;        // data-class record retired
 		estate <= E_IDLE;
 	end
 
