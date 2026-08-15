@@ -86,7 +86,7 @@ parameter CONF_STR = {
 	// 0x1F00_0000.  Emitted by the macro-on build only; a stock legacy Main
 	// skips the field (no SS/UART/MIDI substrings), a ring-aware host
 	// validates it per the spec section 4.1 pipeline before any LW touch.
-	"TGFX16;IRQ:BLK=8:1100,AXI:1100:40:LW,AXI:1F000000:20000:DDR;",
+	"TGFX16;IRQ:BLK=1:1100,AXI:1100:40:LW,AXI:1F000000:20000:DDR;",
 `else
 	"TGFX16;;",
 `endif

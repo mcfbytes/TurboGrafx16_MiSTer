@@ -9,7 +9,7 @@
 //
 //  Register map -- byte offsets inside the 2 MB LW window (0xFF200000).
 //  The block claims 0x1000..0x101F; the matching CONF_STR declaration for
-//  a future host is "IRQ:BLK=8:1000" (spec-draft s4.1).  EVERY other
+//  a future host is "IRQ:BLK=1:1000" (spec-draft s4.1 + the 1-based-ordinal ruling).  EVERY other
 //  offset of the window answers 0xDEADBEEF (H-1: decoded-but-unused is
 //  safe, unanswered is a hang; the task pins the default data value).
 //

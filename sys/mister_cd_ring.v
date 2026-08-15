@@ -26,7 +26,7 @@
 //     free-running and never reset; TSTAMPs are re-based at reset.
 //
 //  Map (byte offsets in the 2 MB LW window; CONF_STR declares
-//  "IRQ:BLK=8:1100,AXI:1100:40:LW,AXI:1F000000:20000:DDR"):
+//  "IRQ:BLK=1:1100,AXI:1100:40:LW,AXI:1F000000:20000:DDR"):
 //   0x1100  CAUSE   R : {12'h0, tag[3:0], payload[15:0]}, zero iff idle.
 //                       tag = one-hot BLK (bit 16).  payload = 0x8105, the
 //                       honest SD-request word: valid | count 1 | blksz
