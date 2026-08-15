@@ -80,6 +80,16 @@
 //       reads back the mirror on every poll across the fire.  A watchdog
 //       that cleared more than the drain pipeline (replayer + beat FIFO)
 //       fails this leg by construction.
+//   C9  DIAG (0x1140) observability: E_DRAIN readable from the bus during
+//       the C8b wedge, exact idle decode, wd_fires=1 after the one drain
+//       fire, 0x1144 unclaimed (H-1), ID neighbor intact, SUM_CLR clears.
+//   C9b wd_fires is the DRAIN watchdog's count ONLY: a forced header
+//       response timeout (E_HDR_WT site) and a forced DATA-phase chunk
+//       timeout (E_DATA site, delivered short per the truncation
+//       contract) each step err_tmo but leave wd_fires at 0 (the
+//       mutation-found gap: without this leg a wd_fires wired to every
+//       timeout path survived the suite -- no other leg fires the
+//       E_DATA site at all).
 //============================================================================
 
 `timescale 1ns/1ps
@@ -1188,6 +1198,81 @@ initial begin
 	axi_rd(A_SUM);  chk_eq(rd_data, 32'd0, "SUM_CLR clears SUM");
 	axi_rd(A_ERRS); chk_eq(rd_data, 32'd0, "SUM_CLR clears ERRS");
 	axi_rd(A_DIAG); chk_eq(rd_data, 32'd0, "SUM_CLR clears wd_fires (C9)");
+
+	// ------------------------------------------------------------- C9b
+	// wd_fires counts the DRAIN watchdog ONLY.  A mutation that also
+	// stepped wd_fires at the E_DATA beat-timeout site SURVIVED the
+	// suite as first written: between the last SUM_CLR and the C9
+	// decode check only the drain fire ever ran, so nothing pinned the
+	// drain-only property against the other two err_tmo paths.  From
+	// the just-cleared state: force a header response timeout (the C4
+	// recipe) -- err_tmo must count it, wd_fires must NOT move, or the
+	// register cannot tell a drain wedge from a dropped beat, which is
+	// the whole reason DIAG exists.
+	$display("C9b: wd_fires drain-only (non-drain timeout leaves it 0)...");
+	model_drop_beats = 1'b1;
+	write_slot(6'd2, 16'd100, head_v[15:0], MAGIC, 16'd100, 1'b0);
+	head_v = head_v + 1;
+	axi_wr(A_HEAD, head_v & 32'h0000FFFF);
+	wait_drained(4000);
+	model_drop_beats = 1'b0;
+	axi_rd(A_ERRS);
+	chk_eq(rd_data, 32'h0100_0000, "C9b: hdr_timeout counted in err_tmo");
+	axi_rd(A_DIAG);
+	chk_eq(rd_data, 32'd0, "C9b: wd_fires holds 0 -- the drain watchdog did not fire");
+	// straggler drains through the injector; the next good record
+	// replays clean and wd_fires still has not moved
+	i = 0;
+	while ((injector.pend_cnt != 9'd0) && (i < 8000)) begin
+		i = i + 1;
+		@(negedge clk_ram);
+	end
+	check(injector.pend_cnt == 9'd0, "C9b: straggler beat drained (no wedge)");
+	repeat (50) @(negedge clk_ram);
+
+	// second half: the E_DATA-site timeout (the header times out at the
+	// E_HDR_WT site; the surviving mutant lived at the DATA-phase site,
+	// which no other leg ever fires).  Let the header phase complete
+	// cleanly, then stall a DATA chunk past the deadline: the replayer
+	// has already begun, so the abort delivers the record SHORT (the
+	// C7b/C8b truncation contract) -- and wd_fires still must not move.
+	s_trunc = truncated_seen;
+	expect_truncated = 1'b1;
+	publish(6'd2, 16'd2050);
+	// arm the stall only after the FIRST data beat has landed in the beat
+	// FIFO: chunk-1 is then already accepted (streams clean), so the 3000-
+	// cycle stall deterministically hits chunk-2's acceptance -- by which
+	// time the replayer has delivered chunk-1's words, so the abort is a
+	// mid-record truncation, never a zero-word no-op that would leave the
+	// golden queue misaligned
+	i = 0;
+	while ((dut.bf_count == 0) && (i < 40000)) begin i = i + 1; @(negedge clk_ram); end
+	check(dut.bf_count != 0, "C9b: chunk-1 data beat landed (header phase clean)");
+	model_drop_beats = 1'b1;
+	wait_drained(8000);
+	model_drop_beats = 1'b0;
+	i = 0;
+	while (truncated_seen == s_trunc && i < 20000) begin i = i + 1; @(negedge clk); end
+	check(truncated_seen == s_trunc + 1, "C9b: aborted record delivered short, then closed");
+	expect_truncated = 1'b0;
+	axi_rd(A_ERRS);
+	chk_eq(rd_data, 32'h0200_0000, "C9b: data-phase timeout counted in err_tmo");
+	axi_rd(A_DIAG);
+	chk_eq(rd_data, 32'd0, "C9b: wd_fires holds 0 across BOTH non-drain timeout sites");
+	i = 0;
+	while ((injector.pend_cnt != 9'd0) && (i < 30000)) begin
+		i = i + 1;
+		@(negedge clk_ram);
+	end
+	check(injector.pend_cnt == 9'd0, "C9b: data-phase stragglers drained (no wedge)");
+	repeat (50) @(negedge clk_ram);
+
+	// recovery: the very next good record replays byte-exact and the
+	// diagnostic word still reads clean
+	publish(6'd2, 16'd2050);
+	wait_drained(3000); wait_consumed(100);
+	axi_rd(A_DIAG);
+	chk_eq(rd_data, 32'd0, "C9b: wd_fires still 0 after recovery");
 
 	if (errors == 0)
 		$display("READER-TB: PASS (%0d checks, %0d records replayed byte-exact, %0d emu reads routed)",
