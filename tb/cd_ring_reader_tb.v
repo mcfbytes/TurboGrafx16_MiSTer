@@ -91,6 +91,12 @@
 //       timeout path survived the suite -- no other leg fires the
 //       E_DATA site at all).
 //   C10 adversarial re-check of the pass-2 retire path (independent review).
+//       C10a the INDEX half of the OPEN-CDR-12 predicate.  C3 pins the
+//            length half only: every record it publishes with len 2050 is
+//            also index 2, so a fabric that dropped the index term and
+//            retired on `hdr_len == 2050' ALONE passed the whole suite
+//            (mutation P2, survivor).  The missing counterexample is a
+//            NON-index-2 record of exactly the cooked-sector length.
 //       C10b the predicate is on the WHOLE header index byte.  The host's
 //            normative rule is `io_index == 2' over the full uint8_t
 //            (cdring.h cd_record_is_data_class); the fabric compared
@@ -99,6 +105,14 @@
 //            REQ_LBA/REQ_CNT.  Replay is 6-bit by construction (cdr_index
 //            is 6 bits, and the tap routes it), so the record still plays
 //            byte-exact down the data path; only the credit pair is wrong.
+//       C10c a retire must NOT survive a core reset.  The clk_ddr half has
+//            no reset term ON PURPOSE, so a record already in E_DRAIN when
+//            the core is reset still replays and still steps TAIL -- and
+//            its retire toggle then crosses into a clk domain that reset
+//            has just zeroed REQ_LBA/REQ_CNT in.  Pins that the stale
+//            event is dropped, that HEAD survives while the request pair
+//            does not, that head==tail keeps idle idle, and that the very
+//            next record after re-arming steps exactly once.
 //============================================================================
 
 `timescale 1ns/1ps
@@ -775,6 +789,7 @@ integer    c8_j;
 // C10 adversarial-leg scratch (independent pass-2 re-check)
 integer    c10_slot;
 reg [31:0] c10_lba, c10_cnt, c10_errs;
+reg [15:0] c10_tail0;
 
 reg [15:0] s_head;
 reg [15:0] s_tail;
@@ -1287,6 +1302,28 @@ initial begin
 	axi_rd(A_DIAG);
 	chk_eq(rd_data, 32'd0, "C9b: wd_fires still 0 after recovery");
 
+	// ------------------------------------------------------------- C10a
+	// The INDEX half of the OPEN-CDR-12 predicate.  C3's counterexamples are
+	// all index 2 (len 12, len 2354), so they pin the LENGTH term only: drop
+	// the index term from the fabric and C3 still passes.  The sharp shape is
+	// the other diagonal -- a record that is NOT index 2 but IS exactly the
+	// cooked-sector length.  index 3 rides the CDDA path, and a 2050-byte
+	// audio burst is a legal frame there; it must replay byte-exact down the
+	// audio select and leave the request pair alone.
+	$display("C10a: predicate index term (non-index-2 at the sector length)...");
+	axi_wr(A_REQLBA, 32'h0000_1400);
+	axi_wr(A_REQCNT, 32'd6);
+	repeat (20) @(negedge clk);
+	publish(6'd2, 16'd2050);     // data-class: steps
+	publish(6'd3, 16'd2050);     // NOT index 2, sector length: must NOT step
+	publish(6'd4, 16'd2050);     // NOT index 2, sector length: must NOT step
+	publish(6'd2, 16'd2050);     // data-class again: steps
+	wait_drained(20000); wait_consumed(400);
+	axi_rd(A_REQLBA);
+	chk_eq(rd_data, 32'h0000_1402, "C10a: REQ_LBA stepped by the two index-2 records only");
+	axi_rd(A_REQCNT);
+	chk_eq(rd_data, 32'd4,         "C10a: REQ_CNT decremented twice, not four times");
+
 	// ------------------------------------------------------------- C10b
 	// The predicate is on the WHOLE header index byte.  hdr[39:32] is the
 	// host's uint8_t io_index, and the host's normative data-class rule
@@ -1318,6 +1355,54 @@ initial begin
 	chk_eq(rd_data, c10_cnt, "C10b: index byte 0x42 does NOT decrement REQ_CNT");
 	axi_rd(A_ERRS);
 	chk_eq(rd_data, c10_errs, "C10b: ...and it is not a fault either -- it replayed clean");
+
+	// ------------------------------------------------------------- C10c
+	// A retire must not survive a core reset.  The clk_ddr half is
+	// reset-independent by design, so a record already draining when the core
+	// is reset finishes replaying and still steps TAIL; its retire toggle then
+	// crosses into a clk domain where reset has just zeroed REQ_LBA/REQ_CNT.
+	// If that event lands after the zeroing, the ARM's freshly reset credit
+	// pair is stepped for a record from the previous session.
+	$display("C10c: retire vs core reset...");
+	axi_wr(A_REQLBA, 32'h0000_2000);
+	axi_wr(A_REQCNT, 32'd9);
+	repeat (20) @(negedge clk);
+	publish(6'd2, 16'd2050);
+	i = 0;
+	while ((dut.estate !== 4'd5) && (i < 400000)) begin i = i + 1; @(posedge clk_ram); end
+	check(i < 400000, "C10c: record reached E_DRAIN (replay in flight)");
+	c10_tail0 = dut.tail;
+	@(negedge clk); reset = 1'b1;
+	i = 0;
+	while ((dut.tail === c10_tail0) && (i < 400000)) begin i = i + 1; @(posedge clk_ram); end
+	check(dut.tail === (c10_tail0 + 16'd1),
+	      "C10c: the in-flight record still retired (clk_ddr half is reset-independent)");
+	repeat (400) @(negedge clk);         // the rt CDC edge lands inside the reset
+	@(negedge clk); reset = 1'b0;
+	repeat (60) @(negedge clk);
+	axi_rd(A_REQLBA);
+	chk_eq(rd_data, 32'd0, "C10c: REQ_LBA is the reset default -- the stale retire was dropped");
+	axi_rd(A_REQCNT);
+	chk_eq(rd_data, 32'd0, "C10c: REQ_CNT is the reset default (clamp holds it at zero)");
+	axi_rd(A_CTRL);
+	check(rd_data[0] === 1'b0, "C10c: core reset dropped RING_EN (legacy fallback)");
+	axi_rd(A_HEAD);
+	chk_eq(rd_data & 32'h0000FFFF, head_v & 32'h0000FFFF,
+	       "C10c: HEAD SURVIVES the reset (free-running pair, host-owned)");
+	axi_rd(A_TAIL);
+	chk_eq(rd_data & 32'h0000FFFF, head_v & 32'h0000FFFF,
+	       "C10c: TAIL still paired with HEAD -- idle stays idle across reset");
+	// re-arm and re-seed: accounting is exact again, from the ARM's numbers
+	axi_wr(A_CTRL, 32'h0000_0001);
+	axi_wr(A_REQLBA, 32'h0000_3000);
+	axi_wr(A_REQCNT, 32'd4);
+	repeat (40) @(negedge clk);
+	publish(6'd2, 16'd2050);
+	wait_drained(8000); wait_consumed(200);
+	axi_rd(A_REQLBA);
+	chk_eq(rd_data, 32'h0000_3001, "C10c: exactly one step after re-arm");
+	axi_rd(A_REQCNT);
+	chk_eq(rd_data, 32'd3,         "C10c: exactly one decrement after re-arm");
 
 	if (errors == 0)
 		$display("READER-TB: PASS (%0d checks, %0d records replayed byte-exact, %0d emu reads routed)",
